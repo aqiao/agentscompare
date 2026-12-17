@@ -45,8 +45,8 @@
 | D-02 | 平台代码位置 | 放在外层仓库根目录：`pyproject.toml`、`src/agentcompare/`、`tests/`、`scripts/`。`projects/` 只放被评测项目 | 已确认 |
 | D-03 | Requirement 和 Task 规格文件格式 | YAML，每个 Requirement 一个文件，Task 内嵌或同目录 | 已确认 |
 | D-04 | Kimi 非交互模式下的写文件权限参数 | 由 A-11 探查确定，不预设 | 待 A-11 |
-| P-01 | 现有文档先提交到 `main` | 所有细化项分支从包含这些文档的 `main` 创建 | 已提交到本地 `main`，待推送 |
-| P-02 | 关联 GitHub Project `agents-compare` | 每个细化项一个 Issue，加入该 Project（4.4 节）。需要 `gh` 令牌带 `project` 权限 | 待执行 |
+| P-01 | 现有文档先提交到 `main` | 所有细化项分支从包含这些文档的 `main` 创建 | 已完成（`829edca`） |
+| P-02 | 关联 GitHub Project `agents-compare` | 每个细化项一个 Issue，加入该 Project（4.4 节） | 已完成：Issue #1 至 #18，Milestone `Phase A` |
 
 ## 4. 跟踪方式
 
@@ -101,12 +101,13 @@ A-00 提供 `scripts/plan_coverage.py`，检查：
 
 ### 4.4 GitHub Issue 与 Project
 
-- 仓库：`aqiao/agentscompare`；Project：`agents-compare`。
+- 仓库：`aqiao/agentscompare`；Project：`agents-compare`（https://github.com/users/aqiao/projects/2）。
 - 每个细化项一个 Issue，标题为 `[A-08] 沙箱管理`。正文包含内容、覆盖的需求、依赖，以及验收检查的勾选列表（每项一个 `- [ ] A-08-AC1 ...`），便于在 Project 中看到进度。
-- 标签：`phase:A`、`size:S|M|L`；A-11 另加 `spike`。
-- Project 字段：内置 Status（Todo、In Progress、In Review、Done），自定义字段 Plan-Item（文本）、Phase（单选）、Size（单选）。
-- 依赖用 Issue 正文中的“依赖：#编号”表示。
-- Issue 由脚本从本文件第 5 节生成，避免手工抄写出错；本文件修改验收检查后重新同步。
+- 阶段用仓库 Milestone 表示：阶段 A 的 Issue 都属于 Milestone `Phase A`。
+- Project 字段：使用已有的 Status（Todo、In progress、Done）和 Size（取 S、M、L）；新增文本字段 Plan-Item。PR 已开但未合并的状态通过 Project 的 Linked pull requests 字段查看，不单独设 In Review。
+- 标签：A-11 加 `spike`。
+- 依赖写在 Issue 正文中（“依赖：#编号”），同时尽量设置 GitHub 原生的 blocked by 关系。
+- Issue 由 `scripts/sync_plan_issues.py` 从本文件第 5 节生成和更新，避免手工抄写出错。重新同步时保留 Issue 中已勾选的验收检查。修改验收检查请改本文件后重新同步，不要直接编辑 Issue 正文。
 
 ## 5. 细化项
 
@@ -369,24 +370,24 @@ A-11 只依赖样例项目，可以尽早做；它的结论决定 A-12、A-13、
 
 | ID | 名称 | 规模 | 依赖 | 分支 | Issue |
 |---|---|---|---|---|---|
-| A-00 | 工程骨架 | M | P-01、D-01、D-02 | `plan/A-00-skeleton` | |
-| A-01 | SQLite 存储与迁移 | M | A-00 | `plan/A-01-sqlite` | |
-| A-02 | 文件产物存储 | S | A-01 | `plan/A-02-artifacts` | |
-| A-03 | 项目登记 | S | A-01 | `plan/A-03-project` | |
-| A-04 | 样例被评测项目 | S | A-00 | `plan/A-04-sample-project` | |
-| A-05 | Requirement 与 Task 规格和校验 | M | A-01 | `plan/A-05-task-spec` | |
-| A-06 | Run 服务与状态机 | M | A-02、A-05 | `plan/A-06-run` | |
-| A-07 | 事件存储 | M | A-01、A-02 | `plan/A-07-events` | |
-| A-08 | 沙箱管理 | M | A-03 | `plan/A-08-sandbox` | |
-| A-09 | Agent Adapter 接口 | M | A-06、A-07 | `plan/A-09-adapter-spi` | |
-| A-10 | 进程控制与恢复 | M | A-09 | `plan/A-10-process` | |
-| A-11 | Kimi 用量和行为探查 | S | A-04 | `plan/A-11-kimi-probe` | |
-| A-12 | Kimi 受控 profile | S | A-11 | `plan/A-12-kimi-profile` | |
-| A-13 | Kimi Adapter | L | A-08、A-10、A-12 | `plan/A-13-kimi-adapter` | |
-| A-14 | 候选回收 | M | A-06、A-08 | `plan/A-14-candidate` | |
-| A-15 | 用量采集、价目表与成本记录 | M | A-01、A-11 | `plan/A-15-usage-cost` | |
-| A-16 | 脱敏 | S | A-07 | `plan/A-16-redaction` | |
-| A-17 | 端到端闭环 | M | A-04 至 A-16 | `plan/A-17-e2e` | |
+| A-00 | 工程骨架 | M | P-01、D-01、D-02 | `plan/A-00-skeleton` | #1 |
+| A-01 | SQLite 存储与迁移 | M | A-00 | `plan/A-01-sqlite` | #2 |
+| A-02 | 文件产物存储 | S | A-01 | `plan/A-02-artifacts` | #3 |
+| A-03 | 项目登记 | S | A-01 | `plan/A-03-project` | #4 |
+| A-04 | 样例被评测项目 | S | A-00 | `plan/A-04-sample-project` | #5 |
+| A-05 | Requirement 与 Task 规格和校验 | M | A-01 | `plan/A-05-task-spec` | #6 |
+| A-06 | Run 服务与状态机 | M | A-02、A-05 | `plan/A-06-run` | #7 |
+| A-07 | 事件存储 | M | A-01、A-02 | `plan/A-07-events` | #8 |
+| A-08 | 沙箱管理 | M | A-03 | `plan/A-08-sandbox` | #9 |
+| A-09 | Agent Adapter 接口 | M | A-06、A-07 | `plan/A-09-adapter-spi` | #10 |
+| A-10 | 进程控制与恢复 | M | A-09 | `plan/A-10-process` | #11 |
+| A-11 | Kimi 用量和行为探查 | S | A-04 | `plan/A-11-kimi-probe` | #12 |
+| A-12 | Kimi 受控 profile | S | A-11 | `plan/A-12-kimi-profile` | #13 |
+| A-13 | Kimi Adapter | L | A-08、A-10、A-12 | `plan/A-13-kimi-adapter` | #14 |
+| A-14 | 候选回收 | M | A-06、A-08 | `plan/A-14-candidate` | #15 |
+| A-15 | 用量采集、价目表与成本记录 | M | A-01、A-11 | `plan/A-15-usage-cost` | #16 |
+| A-16 | 脱敏 | S | A-07 | `plan/A-16-redaction` | #17 |
+| A-17 | 端到端闭环 | M | A-04 至 A-16 | `plan/A-17-e2e` | #18 |
 
 Issue 列在创建 Issue 后填写编号。进度状态见 GitHub Project `agents-compare`。
 
