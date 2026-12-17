@@ -129,7 +129,7 @@ MVP 部署为一个本地控制进程和若干受控子进程。逻辑上保持�
 ~/Learning/ai-workspace/                 # 平台工作区，也是外层 Git 仓库 aqiao/agentscompare
 ├── .gitignore
 ├── pyproject.toml                       # 平台代码：Python 3.12+，uv 管理
-├── src/agentcompare/                    # 平台源码
+├── src/agentscompare/                   # 平台源码
 ├── tests/                               # 平台测试和录制样本
 ├── scripts/                             # 样例项目生成、计划覆盖检查等脚本
 ├── control/                             # 受版本管理的文档和配置
@@ -166,7 +166,7 @@ MVP 部署为一个本地控制进程和若干受控子进程。逻辑上保持�
     ├── reports/<report-id>/             # 静态 HTML 和 JSON 报告
     └── locks/                           # 本地租约和进程协调信息
 
-~/Library/Caches/agentcompare/sandboxes/<随机 id>/   # 执行沙箱，位于平台工作区之外
+~/Library/Caches/agentscompare/sandboxes/<随机 id>/  # 执行沙箱，位于平台工作区之外
 <评测器私有目录>/                                    # 隐藏测试、参考解、校准结果；评测器专用用户持有，权限 700
 ```
 
@@ -175,7 +175,7 @@ MVP 部署为一个本地控制进程和若干受控子进程。逻辑上保持�
 ### 5.2 仓库边界
 
 - 外层仓库负责平台代码（`src/`、`tests/`、`scripts/`）、`control/`、`.gitignore` 和工作区说明。
-- 平台开发进度在 GitHub Project `agents-compare` 中跟踪，规则见 `control/plans/phase-a.md` 第 4 节。
+- 平台开发进度在 GitHub Project `agentscompare` 中跟踪，规则见 `control/plans/phase-a.md` 第 4 节。
 - `projects/<project>` 是独立 Git 仓库，其内容不应被外层仓库跟踪。
 - `.runtime/` 不纳入任何 Git 仓库。
 - 隐藏测试、参考答案和评测器私有配置不应放在实现 Agent 可访问的项目工作区中。
@@ -186,7 +186,7 @@ MVP 部署为一个本地控制进程和若干受控子进程。逻辑上保持�
 MVP 推荐：
 
 ```text
-agentcompare 控制进程
+agentscompare 控制进程
 ├── kimi -p / kimi acp 子进程
 ├── kiro-cli chat --no-interactive / kiro-cli acp 子进程
 ├── Git 子进程
@@ -963,40 +963,40 @@ MVP 的选择：
 以下是逻辑 CLI，命令名可在实现阶段调整：
 
 ```text
-agentcompare project add <repo-path>
-agentcompare requirement create <spec-file>
-agentcompare task validate <task-id>
-agentcompare task approve <task-id>
+agentscompare project add <repo-path>
+agentscompare requirement create <spec-file>
+agentscompare task validate <task-id>
+agentscompare task approve <task-id>
 
-agentcompare run start \
+agentscompare run start \
   --task <task-id> \
   --agent kimi \
   --model <model> \
   --mode <mode>
 
-agentcompare run watch <run-id>
-agentcompare run cancel <run-id>
-agentcompare run collect <run-id>
+agentscompare run watch <run-id>
+agentscompare run cancel <run-id>
+agentscompare run collect <run-id>
 
-agentcompare compare start \
+agentscompare compare start \
   --task-set <task-set-id> \
   --config <config-a> --config <config-b> \
   --repeat 3 --strategy staged --budget <金额>
-agentcompare compare status <round-id>
+agentscompare compare status <round-id>
 
-agentcompare review accept|reject <run-id> --reason <text>   # 提示选择投入时间区间
-agentcompare triage <run-id> --category <失败类别>           # 提示选择投入时间区间
-agentcompare human start|stop --task <task-id>                # P1，显式计时
+agentscompare review accept|reject <run-id> --reason <text>   # 提示选择投入时间区间
+agentscompare triage <run-id> --category <失败类别>           # 提示选择投入时间区间
+agentscompare human start|stop --task <task-id>                # P1，显式计时
 
-agentcompare eval run --run <run-id>
-agentcompare hidden-test calibrate --task <task-id>
+agentscompare eval run --run <run-id>
+agentscompare hidden-test calibrate --task <task-id>
 
-agentcompare usage collect --run <run-id>
-agentcompare usage reconcile --period <yyyy-mm>
-agentcompare pricebook validate <price-book-file>
+agentscompare usage collect --run <run-id>
+agentscompare usage reconcile --period <yyyy-mm>
+agentscompare pricebook validate <price-book-file>
 
-agentcompare report build --task <task-id> --format html,json
-agentcompare integrate --requirement <requirement-id>
+agentscompare report build --task <task-id> --format html,json
+agentscompare integrate --requirement <requirement-id>
 ```
 
 所有写操作返回稳定 ID，并支持机器可读的 JSON 输出。

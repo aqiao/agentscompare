@@ -42,11 +42,11 @@
 | ID | 决策 | 建议 | 状态 |
 |---|---|---|---|
 | D-01 | 平台实现语言和工具链 | Python 3.12+（本机为 3.14.3），uv 管理依赖，pytest 测试，ruff 检查，标准库 `sqlite3`，CLI 用 Typer。理由：统计计算（自助法重抽样）和后续 DuckDB 分析在 Python 生态最方便；Agent 都是外部 CLI，语言不影响接入 | 已确认 |
-| D-02 | 平台代码位置 | 放在外层仓库根目录：`pyproject.toml`、`src/agentcompare/`、`tests/`、`scripts/`。`projects/` 只放被评测项目 | 已确认 |
+| D-02 | 平台代码位置 | 放在外层仓库根目录：`pyproject.toml`、`src/agentscompare/`、`tests/`、`scripts/`。`projects/` 只放被评测项目 | 已确认 |
 | D-03 | Requirement 和 Task 规格文件格式 | YAML，每个 Requirement 一个文件，Task 内嵌或同目录 | 已确认 |
 | D-04 | Kimi 非交互模式下的写文件权限参数 | 由 A-11 探查确定，不预设 | 待 A-11 |
 | P-01 | 现有文档先提交到 `main` | 所有细化项分支从包含这些文档的 `main` 创建 | 已完成（`829edca`） |
-| P-02 | 关联 GitHub Project `agents-compare` | 每个细化项一个 Issue，加入该 Project（4.4 节） | 已完成：Issue #1 至 #18，Milestone `Phase A` |
+| P-02 | 关联 GitHub Project `agentscompare` | 每个细化项一个 Issue，加入该 Project（4.4 节） | 已完成：Issue #1 至 #18，Milestone `Phase A` |
 
 ## 4. 跟踪方式
 
@@ -64,7 +64,7 @@
 | 层 | 记录什么 | 位置 |
 |---|---|---|
 | 计划 | 细化项定义、覆盖的需求、验收检查 | 本文件第 5、7 节 |
-| 进度 | 每个细化项的状态和负责人 | GitHub Project `agents-compare`，每个细化项一个 Issue（4.4 节）；状态以 Project 为准，本文件不重复维护 |
+| 进度 | 每个细化项的状态和负责人 | GitHub Project `agentscompare`，每个细化项一个 Issue（4.4 节）；状态以 Project 为准，本文件不重复维护 |
 | 代码 | 每个验收检查至少对应一个自动化测试或一份检查记录 | 测试用 `@pytest.mark.plan("A-08-AC1")` 标注；无法自动化的检查记录在 `control/plans/evidence/` |
 | Git | 细化项的实现过程和合并证据 | 每个细化项一个分支和一个 PR，合并提交带 `Plan-Item` trailer |
 
@@ -101,7 +101,7 @@ A-00 提供 `scripts/plan_coverage.py`，检查：
 
 ### 4.4 GitHub Issue 与 Project
 
-- 仓库：`aqiao/agentscompare`；Project：`agents-compare`（https://github.com/users/aqiao/projects/2）。
+- 仓库：`aqiao/agentscompare`；Project：`agentscompare`（https://github.com/users/aqiao/projects/2）。
 - 每个细化项一个 Issue，标题为 `[A-08] 沙箱管理`。正文包含内容、覆盖的需求、依赖，以及验收检查的勾选列表（每项一个 `- [ ] A-08-AC1 ...`），便于在 Project 中看到进度。
 - 阶段用仓库 Milestone 表示：阶段 A 的 Issue 都属于 Milestone `Phase A`。
 - Project 字段：使用已有的 Status（Todo、In progress、Done）和 Size（取 S、M、L）；新增文本字段 Plan-Item。PR 已开但未合并的状态通过 Project 的 Linked pull requests 字段查看，不单独设 In Review。
@@ -115,13 +115,13 @@ A-00 提供 `scripts/plan_coverage.py`，检查：
 
 ### A-00 工程骨架
 
-- **内容**：按 D-01、D-02 建立 Python 包和 `agentcompare` 命令；统一的 `--json` 输出格式（成功和失败都输出一个 JSON 对象，失败时退出码非 0）；路径解析模块（工作区根、`.runtime/`、工作区外的沙箱根目录，均可通过环境变量覆盖）；pytest、ruff 配置；`scripts/plan_coverage.py` 初版。
+- **内容**：按 D-01、D-02 建立 Python 包和 `agentscompare` 命令；统一的 `--json` 输出格式（成功和失败都输出一个 JSON 对象，失败时退出码非 0）；路径解析模块（工作区根、`.runtime/`、工作区外的沙箱根目录，均可通过环境变量覆盖）；pytest、ruff 配置；`scripts/plan_coverage.py` 初版。
 - **覆盖**：NFR-PORT-001、NFR-DATA-001
 - **依赖**：P-01、D-01、D-02
 - **规模**：M
 - **分支**：`plan/A-00-skeleton`
 - **验收**：
-  - A-00-AC1：`uv run agentcompare --version --json` 输出版本号 JSON。
+  - A-00-AC1：`uv run agentscompare --version --json` 输出版本号 JSON。
   - A-00-AC2：路径模块返回的沙箱根目录不在工作区目录树内；指向工作区内时报错。
   - A-00-AC3：`uv run pytest` 和 `uv run ruff check` 通过。
   - A-00-AC4：`scripts/plan_coverage.py` 能解析本文件并列出全部验收检查 ID。
@@ -153,7 +153,7 @@ A-00 提供 `scripts/plan_coverage.py`，检查：
 
 ### A-03 项目登记
 
-- **内容**：`agentcompare project add <path>`：校验路径在 `projects/` 下且是独立 Git 仓库，记录项目 ID、默认分支、当前基线 SHA；`.gitignore` 增加 `projects/*/` 和 `!projects/.gitkeep`，使被评测项目不进入外层仓库。
+- **内容**：`agentscompare project add <path>`：校验路径在 `projects/` 下且是独立 Git 仓库，记录项目 ID、默认分支、当前基线 SHA；`.gitignore` 增加 `projects/*/` 和 `!projects/.gitkeep`，使被评测项目不进入外层仓库。
 - **覆盖**：FR-PROJ-001、FR-PROJ-003
 - **依赖**：A-01
 - **规模**：S
@@ -298,7 +298,7 @@ A-00 提供 `scripts/plan_coverage.py`，检查：
 
 ### A-15 用量采集、价目表与成本记录
 
-- **内容**：按 A-11 确定的主数据源实现 `collect_usage`，写入 Usage（通道、单位、token 类型、解析器版本）；价目表文件格式和 `agentcompare pricebook validate`；按价目表生成 CostRecord，`lifecycle_stage` 由 Run 类型自动确定；阶段 A 只计算标价金额，订阅的摊销后金额记为 `unavailable`，到阶段 B 实现；`agentcompare usage collect` 命令。
+- **内容**：按 A-11 确定的主数据源实现 `collect_usage`，写入 Usage（通道、单位、token 类型、解析器版本）；价目表文件格式和 `agentscompare pricebook validate`；按价目表生成 CostRecord，`lifecycle_stage` 由 Run 类型自动确定；阶段 A 只计算标价金额，订阅的摊销后金额记为 `unavailable`，到阶段 B 实现；`agentscompare usage collect` 命令。
 - **覆盖**：FR-AGENT-010、FR-OBS-003、FR-COST-001（部分）、FR-COST-002、FR-COST-004
 - **依赖**：A-01、A-11
 - **规模**：M
@@ -389,7 +389,7 @@ A-11 只依赖样例项目，可以尽早做；它的结论决定 A-12、A-13、
 | A-16 | 脱敏 | S | A-07 | `plan/A-16-redaction` | #17 |
 | A-17 | 端到端闭环 | M | A-04 至 A-16 | `plan/A-17-e2e` | #18 |
 
-Issue 列在创建 Issue 后填写编号。进度状态见 GitHub Project `agents-compare`。
+Issue 列在创建 Issue 后填写编号。进度状态见 GitHub Project `agentscompare`。
 
 估算合计：S 6 个、M 11 个、L 1 个，按上限计约 28 个工作日，按下限计约 15 个工作日。
 
