@@ -190,7 +190,7 @@ A-00 提供 `scripts/plan_coverage.py`，检查：
 ### A-06 Run 服务与状态机
 
 - **内容**：创建 Run 前校验基线提交存在；创建 Run 时冻结配置快照（Task 版本、基线 SHA、被评测项目依赖锁文件的哈希、Agent 和适配器版本、模型请求值、模式、提示词模板哈希、策略哈希、有效配置哈希、价目表版本），写入 `config.json` 和 Run 表；Run 状态机 `created → preparing → running → collecting → succeeded | failed | timed_out | cancelled`；非法流转被拒绝；重试创建新 Run 并记录 `parent_run_id`；`delivery`、`native_status` 字段。
-- **覆盖**：FR-RUN-001、FR-RUN-007、FR-AGENT-004、NFR-REPRO-001
+- **覆盖**：FR-PROJ-002、FR-RUN-001、FR-RUN-007、FR-AGENT-004、NFR-REPRO-001
 - **依赖**：A-02、A-05
 - **规模**：M
 - **分支**：`plan/A-06-run`
