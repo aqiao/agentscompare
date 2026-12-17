@@ -214,6 +214,12 @@ agentscompare 控制进程
 
 ### 6.2 核心实体
 
+表结构见 `src/agentscompare/store/sql/`，通过版本化迁移创建。约定如下：
+
+- Requirement 和 Task 按 `(id, version)` 保存历史版本，Task 通过 `requirement_version` 指向具体的 Requirement 版本。
+- 金额字段使用十进制字符串（TEXT），避免浮点误差；NULL 表示不可得（unavailable），不表示 0。
+- 被 Run 引用的证据表（Event、Artifact、Usage、CostRecord）不设级联删除。
+
 #### Project
 
 ```text
@@ -230,7 +236,7 @@ acceptance_spec, status, created_at
 #### Task
 
 ```text
-id, requirement_id, version, title, goal, non_goals,
+id, version, requirement_id, requirement_version, title, goal, non_goals,
 base_commit, depends_on, acceptance_spec, verification_spec,
 interface_contract, task_class, size_class, comparison_grade,
 budget_spec, status, created_at
