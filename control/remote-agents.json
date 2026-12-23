@@ -1,0 +1,22 @@
+{
+  "identity_file": "/Users/aqiao/Work/Resources/KeyPair/dwlle-global-virginia.pem",
+  "repository": "aqiao/agentscompare",
+  "base_branch": "main",
+  "kimi": {
+    "target": "ec2-user@54.167.22.109",
+    "home": "/home/ec2-user"
+  },
+  "kiro": {
+    "target": "ec2-user@54.166.59.225",
+    "home": "/home/ec2-user"
+  },
+  "controller_ssh_key": "/home/ec2-user/.ssh/agentscompare_kiro",
+  "required_checks": [
+    "Lint (ruff)",
+    "Test (pytest)"
+  ],
+  "review_rounds": 3,
+  "agent_timeout_seconds": 7200,
+  "checks_timeout_seconds": 3600,
+  "checks_poll_seconds": 20
+}

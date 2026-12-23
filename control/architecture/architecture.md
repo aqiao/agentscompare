@@ -3,11 +3,11 @@
 | 项目 | 内容 |
 |---|---|
 | 文档状态 | Draft，供评审 |
-| 版本 | v0.3 |
-| 日期 | 2026-12-16 |
-| 对应需求 | `control/requirements/requirements.md` v0.3 |
+| 版本 | v0.4 |
+| 日期 | 2026-12-23 |
+| 对应需求 | `control/requirements/requirements.md` v0.4 |
 | 相关文档 | `control/metrics/metrics.md`、`control/research/orca-evaluation.md` |
-| 架构范围 | 本地 MVP，兼顾后续团队化和自动路由 |
+| 架构范围 | 本地 MVP + 显式启用的远程协同 Worker |
 
 ## 修订记录
 
@@ -16,6 +16,7 @@
 | v0.1 | 初稿 |
 | v0.2 | Kiro Adapter 改为基于 `kiro-cli` headless；评测器 P0 即使用 L2 隔离；沙箱移出平台工作区；新增干净 Agent 配置、顺序比较和路径审计；新增隐藏测试管理；新增 Usage、CostRecord、PriceBook、AccountSnapshot 实体和 Metering 组件；Run 状态机去掉 `verifying`；Adapter 结果拆成三个独立维度；报告改为静态 HTML/JSON；新增与 Orca 的关系和 ADR-010 至 ADR-013 |
 | v0.3 | 明确不基于 Orca 实现（ADR-010）；新增 ComparisonRound 和 HumanIntervention 实体、分轮淘汰流程和预算检查；新增 ADR-014 至 ADR-016 |
+| v0.4 | 新增远程 Kimi/Kiro 串行协同：Kimi 主机运行持久化控制器，Kiro 独立审查，必需 CI 通过后由 Kimi 合并；新增 ADR-017 |
 
 ## 1. 架构目标
 
@@ -195,6 +196,36 @@ agentscompare 控制进程
 ```
 
 只有出现长时间任务、并发调度或远程 Worker 需求时，才拆出常驻 daemon。
+
+### 5.4 远程协同 Worker
+
+`control/remote-agents.json` 显式启用两台远程执行主机。Kimi 主机同时承担控制器角色，每个任务由独立的 systemd 用户服务运行；本地客户端只负责提交和查询，本地关机或 SSH 断开不影响已提交任务。
+
+```text
+本地 remote_collab.py submit
+  → Kimi 主机：任务规格 + state.json + 独立 clone + systemd 服务
+  → Kimi 实现，控制器创建候选分支和 PR
+  → Kimi 主机通过专用 SSH 密钥调用 Kiro 主机
+  → Kiro 在独立 clone 中只读审查，结论绑定候选 SHA
+  → 必需 CI 通过，且 PR 头提交仍等于已审查 SHA
+  → Kimi 执行 gh pr merge --merge
+  → 控制器确认 MERGED 并记录合并提交
+```
+
+不同任务使用不同的 Job ID、目录、分支和 systemd 服务，可并行执行；同一 Task 的实现与审查仍串行交接。Kiro 不修改候选分支，审查原始输出、结构化结论、实现日志和状态保存在两台主机的 `~/.local/share/agentscompare/` 下。
+
+本地操作：
+
+```bash
+uv run python scripts/remote_collab.py deploy
+uv run python scripts/remote_collab.py doctor
+uv run python scripts/remote_collab.py submit --task <任务文件> --title <标题>
+uv run python scripts/remote_collab.py status [job-id]
+uv run python scripts/remote_collab.py logs <job-id>
+uv run python scripts/remote_collab.py cancel <job-id>
+```
+
+`required_checks` 明确列出允许进入合并阶段的检查；缺失、等待或失败均不会合并。审查后若 PR 头提交变化，必须重新审查。该流程的自动 push、PR 创建和合并属于用户对此远程工作流的显式授权，不改变其他执行模式的默认审批策略。
 
 ## 6. 数据架构
 
@@ -1092,6 +1123,7 @@ Orca（Stably AI，MIT）这类工具负责开发者日常同时使用多个 Age
 | ADR-014 | 横向比较只在对比任务集上按轮次进行，支持分轮淘汰和预算上限 | 每个配置都要跑，成本为配置数 × Task 数 × 重复次数；把比较限定在固定任务集并淘汰明显更差的配置，使成本可预期 |
 | ADR-015 | 人工投入时间以自报区间为主，等待时间自动测量 | 投入时间无法可靠自动测量；按编辑器活动推算不稳定且涉及隐私；区间自报负担小、粒度够用 |
 | ADR-016 | SQLite 作为状态存储，DuckDB 只作为可选的只读分析工具 | 控制面以多进程小事务为主，SQLite WAL 适合；DuckDB 同时只允许一个读写进程，适合聚合分析，可只读挂载 SQLite 并直接查询 JSONL |
+| ADR-017 | 远程协同控制器放在 Kimi 主机，每个 Job 使用独立 systemd 服务；Kiro 审查和必需 CI 通过后由 Kimi 合并 | 本地断开后任务仍可运行；独立目录和分支支持 Job 并行；审查绑定 SHA 并在合并前复查，避免合并未经审查的新提交 |
 
 ## 17. 需求到架构的映射
 
