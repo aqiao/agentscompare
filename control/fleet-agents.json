@@ -1,0 +1,49 @@
+{
+  "repository": "aqiao/agentscompare",
+  "base_branch": "main",
+  "identity_file": "/Users/aqiao/Work/Resources/KeyPair/dwlle-global-virginia.pem",
+  "controller_ssh_key": "/home/ec2-user/.ssh/agentscompare_fleet",
+  "issue_label": "agentscompare-task",
+  "done_label": "agentscompare-done",
+  "required_checks": [
+    "Lint (ruff)",
+    "Test (pytest)"
+  ],
+  "review_rounds": 3,
+  "max_parallel_issues": 2,
+  "max_parallel_tasks": 2,
+  "poll_seconds": 20,
+  "agent_timeout_seconds": 7200,
+  "checks_timeout_seconds": 3600,
+  "checks_poll_seconds": 20,
+  "roles": {
+    "controller": {
+      "target": "ec2-user@54.196.189.82",
+      "home": "/home/ec2-user",
+      "cli": "kiro",
+      "model": "claude-opus-5.5",
+      "github_user": "aqiao"
+    },
+    "frontend": {
+      "target": "ec2-user@54.166.59.225",
+      "home": "/home/ec2-user",
+      "cli": "kimi",
+      "model": "kimi-code/k3.2-flash",
+      "github_user": "aqiaobest"
+    },
+    "backend": {
+      "target": "ec2-user@54.167.22.109",
+      "home": "/home/ec2-user",
+      "cli": "kimi",
+      "model": "kimi-code/k3.1-pro",
+      "github_user": "jianqiao369"
+    },
+    "reviewer": {
+      "target": "ec2-user@98.81.167.18",
+      "home": "/home/ec2-user",
+      "cli": "kiro",
+      "model": "claude-sonnet-5.6",
+      "github_user": "jjhe369"
+    }
+  }
+}

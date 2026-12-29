@@ -3,11 +3,11 @@
 | 项目 | 内容 |
 |---|---|
 | 文档状态 | Draft，供评审 |
-| 版本 | v0.3 |
-| 日期 | 2026-12-16 |
-| 对应需求 | `control/requirements/requirements.md` v0.3 |
+| 版本 | v0.4 |
+| 日期 | 2026-12-29 |
+| 对应需求 | `control/requirements/requirements.md` v0.4 |
 | 相关文档 | `control/metrics/metrics.md`、`control/research/orca-evaluation.md` |
-| 架构范围 | 本地 MVP，兼顾后续团队化和自动路由 |
+| 架构范围 | 本地 MVP + 四角色远程协同车队 |
 
 ## 修订记录
 
@@ -16,6 +16,7 @@
 | v0.1 | 初稿 |
 | v0.2 | Kiro Adapter 改为基于 `kiro-cli` headless；评测器 P0 即使用 L2 隔离；沙箱移出平台工作区；新增干净 Agent 配置、顺序比较和路径审计；新增隐藏测试管理；新增 Usage、CostRecord、PriceBook、AccountSnapshot 实体和 Metering 组件；Run 状态机去掉 `verifying`；Adapter 结果拆成三个独立维度；报告改为静态 HTML/JSON；新增与 Orca 的关系和 ADR-010 至 ADR-013 |
 | v0.3 | 明确不基于 Orca 实现（ADR-010）；新增 ComparisonRound 和 HumanIntervention 实体、分轮淘汰流程和预算检查；新增 ADR-014 至 ADR-016 |
+| v0.4 | 新增四角色远程车队：Kiro 控制器拆解与调度、Kimi 前端和后端并行开发、Kiro Sonnet 独立审查；支持 GitHub Issue 入口、共享 Context 快照和原生 PR 审批 |
 
 ## 1. 架构目标
 
@@ -195,6 +196,35 @@ agentscompare 控制进程
 ```
 
 只有出现长时间任务、并发调度或远程 Worker 需求时，才拆出常驻 daemon。
+
+### 5.4 四角色远程协同车队
+
+`control/fleet-agents.json` 定义四个独立执行角色。`scripts/fleet_scheduler.py` 部署到四台服务器，常驻控制器位于 `controller` 服务器并以 systemd 用户服务运行；SQLite 持久化 Issue、Task、依赖、PR、审查和事件状态。本机只负责初始部署和可选查询。
+
+| 角色 | Agent 与模型 | 职责 |
+|---|---|---|
+| `controller` | Kiro `claude-opus-5.5` + 固定 Python 调度器 | 需求拆解辅助、状态持久化、派发、CI 检查和串行合并 |
+| `frontend` | Kimi `kimi-code/k3.2-flash` | 前端任务实现和修复，只推送任务分支 |
+| `backend` | Kimi `kimi-code/k3.1-pro` | 后端及通用代码任务实现和修复，只推送任务分支 |
+| `reviewer` | Kiro `claude-sonnet-5.6` | 独立只读审查并提交 GitHub 原生 Review |
+
+GitHub Issue 带 `agentscompare-task` 标签即进入队列。控制器模型只在拆解阶段读取仓库并输出受校验的 Task DAG；状态机、并发限制、重试、审查门禁和合并由 Python 执行。每个 Issue 由独立 systemd 服务运行，控制器重启后重新接管未完成的非活跃 Issue。`max_parallel_tasks` 限制单 Issue 内并行任务数，`max_parallel_issues` 限制跨 Issue 并发。
+
+共享 Context 不复制聊天历史，由版本化需求、基线 commit、`shared_context` 契约和角色补充上下文组成，并保存为任务快照。实现、修复和审查请求引用同一快照；候选 SHA 变化后必须重新审查。
+
+合并链路：
+
+```text
+Kimi 前端/后端在各自服务器独立 clone 中开发并 push
+  → 控制器创建 PR
+  → Kiro Sonnet 在审查服务器独立 clone 中审查
+  → Reviewer 账号提交原生 APPROVE / REQUEST_CHANGES
+  → 控制器核对 GitHub Review 的 commit_id、必需 CI 和当前 PR 头
+  → 控制器合并
+  → 全部子任务合并后验证 main 的必需 CI，更新并关闭原 Issue
+```
+
+生产环境 CD 不在未配置部署目标时自动执行。四角色车队中对自动合并的授权仅适用于经过上述门禁的 `agentscompare-task` 任务。
 
 ## 6. 数据架构
 
@@ -1092,6 +1122,7 @@ Orca（Stably AI，MIT）这类工具负责开发者日常同时使用多个 Age
 | ADR-014 | 横向比较只在对比任务集上按轮次进行，支持分轮淘汰和预算上限 | 每个配置都要跑，成本为配置数 × Task 数 × 重复次数；把比较限定在固定任务集并淘汰明显更差的配置，使成本可预期 |
 | ADR-015 | 人工投入时间以自报区间为主，等待时间自动测量 | 投入时间无法可靠自动测量；按编辑器活动推算不稳定且涉及隐私；区间自报负担小、粒度够用 |
 | ADR-016 | SQLite 作为状态存储，DuckDB 只作为可选的只读分析工具 | 控制面以多进程小事务为主，SQLite WAL 适合；DuckDB 同时只允许一个读写进程，适合聚合分析，可只读挂载 SQLite 并直接查询 JSONL |
+| ADR-017 | 四角色远程车队由控制器服务器上的确定性调度器驱动，模型只负责拆解、开发和审查 | 本地断开后任务可继续；共享 Context 采用 Git 与快照而非共享会话；原生 PR Review、必需 CI 和 SHA 校验共同构成合并门禁 |
 
 ## 17. 需求到架构的映射
 
