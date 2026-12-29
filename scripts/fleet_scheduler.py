@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fcntl
 import json
 import os
 import re
@@ -12,7 +13,10 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
+from collections.abc import Iterator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -28,6 +32,10 @@ REMOTE_PATH = f"{Path.home()}/.local/bin:{Path.home()}/.kimi-code/bin:/usr/local
 
 
 class FleetError(RuntimeError):
+    pass
+
+
+class IntegrationRequired(FleetError):
     pass
 
 
@@ -229,6 +237,52 @@ def checks_outcome(checks: list[dict[str, Any]]) -> str:
     return "passed"
 
 
+@contextmanager
+def exclusive_file_lock(path: Path) -> Iterator[None]:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with path.open("a") as lock_file:
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise FleetError(f"运行单元已被占用：{path.stem}") from None
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def untrusted_environment() -> dict[str, str]:
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if key
+        not in {
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_ENTERPRISE_TOKEN",
+            "GITHUB_ENTERPRISE_TOKEN",
+        }
+    }
+    environment.update(
+        {
+            "DO_NOT_TRACK": "1",
+            "PATH": REMOTE_PATH,
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_ASKPASS": "/bin/false",
+            "SSH_ASKPASS": "/bin/false",
+            "GIT_CONFIG_COUNT": "3",
+            "GIT_CONFIG_KEY_0": "credential.interactive",
+            "GIT_CONFIG_VALUE_0": "false",
+            "GIT_CONFIG_KEY_1": "credential.helper",
+            "GIT_CONFIG_VALUE_1": "",
+            "GIT_CONFIG_KEY_2": "core.askPass",
+            "GIT_CONFIG_VALUE_2": "/bin/false",
+            "GH_PROMPT_DISABLED": "1",
+        }
+    )
+    return environment
+
+
 def run_checked(
     arguments: list[str],
     *,
@@ -258,26 +312,35 @@ def run_logged(
     stdout_path: Path,
     stderr_path: Path,
     timeout: int,
+    untrusted: bool = False,
 ) -> None:
-    with stdout_path.open("w") as stdout, stderr_path.open("w") as stderr:
-        process = subprocess.Popen(
-            arguments,
-            cwd=cwd,
-            stdout=stdout,
-            stderr=stderr,
-            start_new_session=True,
-            env={**os.environ, "DO_NOT_TRACK": "1", "PATH": REMOTE_PATH},
-        )
-        try:
-            return_code = process.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGTERM)
+    environment = untrusted_environment() if untrusted else {
+        **os.environ,
+        "DO_NOT_TRACK": "1",
+        "PATH": REMOTE_PATH,
+    }
+    with tempfile.TemporaryDirectory(prefix="fleet-untrusted-gh-") as gh_config:
+        if untrusted:
+            environment["GH_CONFIG_DIR"] = gh_config
+        with stdout_path.open("w") as stdout, stderr_path.open("w") as stderr:
+            process = subprocess.Popen(
+                arguments,
+                cwd=cwd,
+                stdout=stdout,
+                stderr=stderr,
+                start_new_session=True,
+                env=environment,
+            )
             try:
-                process.wait(timeout=15)
+                return_code = process.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
-            raise FleetError(f"Agent 超时，日志：{stdout_path}") from None
+                os.killpg(process.pid, signal.SIGTERM)
+                try:
+                    process.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+                raise FleetError(f"Agent 超时，日志：{stdout_path}") from None
     if return_code != 0:
         detail = stderr_path.read_text(errors="replace")[-4000:]
         raise FleetError(f"Agent 退出码 {return_code}：{detail}")
@@ -304,6 +367,8 @@ class Store:
                     plan_json TEXT,
                     context_json TEXT,
                     error TEXT,
+                    recovery_count INTEGER NOT NULL DEFAULT 0,
+                    dispatched_at TEXT,
                     updated_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS tasks (
@@ -315,6 +380,8 @@ class Store:
                     depends_json TEXT NOT NULL,
                     status TEXT NOT NULL,
                     round INTEGER NOT NULL DEFAULT 0,
+                    phase TEXT NOT NULL DEFAULT 'pending',
+                    attempt_id TEXT,
                     pr_url TEXT,
                     head_commit TEXT,
                     feedback TEXT,
@@ -332,6 +399,17 @@ class Store:
                 );
                 """
             )
+            for table, column, definition in (
+                ("issues", "recovery_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("issues", "dispatched_at", "TEXT"),
+                ("tasks", "phase", "TEXT NOT NULL DEFAULT 'pending'"),
+                ("tasks", "attempt_id", "TEXT"),
+            ):
+                columns = {
+                    row["name"] for row in db.execute(f"PRAGMA table_info({table})").fetchall()
+                }
+                if column not in columns:
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
     def connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path, timeout=30)
@@ -388,6 +466,10 @@ class Store:
             "head_commit",
             "feedback",
             "round",
+            "phase",
+            "attempt_id",
+            "recovery_count",
+            "dispatched_at",
             "title",
             "body",
             "role",
@@ -591,157 +673,191 @@ def branch_name(issue_number: int, task_id: str) -> str:
     return f"agent/i{issue_number}-{task_id}"
 
 
-def implement_prompt(request: dict[str, Any]) -> str:
+def render_shared_context(request: dict[str, Any]) -> str:
     task = request["task"]
     context = request["context"]
-    prompt = f"""你在 {request["role"]} 角色下开发仓库 {request["repository"]}。
-任务分支：{request["branch"]}
+    return f"""共享 Context 快照：
+base_commit: {context["base_commit"]}
 
 原始需求：
 {context["issue_body"]}
 
-所有角色共享的契约与上下文：
+shared_context：
 {context["shared_context"]}
 
-本任务标题：{task["title"]}
-本任务目标与验收标准：
+task.goal：
 {task["goal"]}
 
-本角色补充上下文：
-{task["context"]}
+task.context：
+{task.get("context", "")}
 
+test_command：
+{request.get("test_command") or "未提供"}
+"""
+
+
+def implement_prompt(request: dict[str, Any]) -> str:
+    prompt = f"""你在 {request["role"]} 角色下开发仓库 {request["repository"]}。
+任务分支：{request["branch"]}
+本任务标题：{request["task"]["title"]}
+
+{render_shared_context(request)}
 项目约定位于 control/ 目录，请阅读适用文件。只修改本任务需要的文件，保持改动聚焦。
 - 运行相关测试。
 - 不要 push、创建 PR、审批或合并；控制器负责这些操作。
 - 你可以本地提交，也可以留下未提交修改。
 - 完成后说明实现和实际执行的测试。
 """
-    if request.get("test_command"):
-        prompt += f"\n任务测试命令：{request['test_command']}\n"
     if request.get("feedback"):
         prompt += f"\n上一轮审查或 CI 反馈（请逐项处理）：\n{request['feedback']}\n"
     return prompt
+
+
+def attempt_workspace(request: dict[str, Any], category: str = "work") -> Path:
+    attempt_id = request.get("attempt_id") or uuid.uuid4().hex
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,63}", attempt_id):
+        raise FleetError("attempt_id 格式无效")
+    request["attempt_id"] = attempt_id
+    return (
+        remote_root()
+        / category
+        / f"i{request['issue_number']}-{request['task_id']}"
+        / f"attempt-{attempt_id}"
+    )
 
 
 def run_implement(request: dict[str, Any]) -> dict[str, Any]:
     role = request["role"]
     if role not in ROLES:
         raise FleetError(f"实现角色无效：{role}")
-    workspace = (
-        remote_root()
-        / "work"
-        / f"i{request['issue_number']}-{request['task_id']}"
-        / f"round-{request['round']}"
+    lock_path = (
+        remote_root() / "locks" / f"implement-i{request['issue_number']}-{request['task_id']}.lock"
     )
-    workspace.mkdir(parents=True, exist_ok=True, mode=0o700)
-    repo_dir = workspace / "repo"
-    branch = request["branch"]
-    remote_ref = f"refs/heads/{branch}"
-    remote_exists = bool(
-        run_checked(
-            [
-                "git",
-                "ls-remote",
-                "--heads",
-                f"https://github.com/{request['repository']}.git",
-                remote_ref,
-            ]
+    with exclusive_file_lock(lock_path):
+        workspace = attempt_workspace(request)
+        workspace.mkdir(parents=True, exist_ok=True, mode=0o700)
+        repo_dir = workspace / "repo"
+        branch = request["branch"]
+        remote_ref = f"refs/heads/{branch}"
+        remote_exists = bool(
+            run_checked(
+                [
+                    "git",
+                    "ls-remote",
+                    "--heads",
+                    f"https://github.com/{request['repository']}.git",
+                    remote_ref,
+                ]
+            ).stdout.strip()
+        )
+        if remote_exists:
+            run_checked(
+                [
+                    "git",
+                    "clone",
+                    "--branch",
+                    branch,
+                    "--single-branch",
+                    f"https://github.com/{request['repository']}.git",
+                    str(repo_dir),
+                ],
+                timeout=300,
+            )
+        else:
+            run_checked(
+                [
+                    "git",
+                    "clone",
+                    "--branch",
+                    request["base_branch"],
+                    "--single-branch",
+                    f"https://github.com/{request['repository']}.git",
+                    str(repo_dir),
+                ],
+                timeout=300,
+            )
+            run_checked(["git", "checkout", "-b", branch], cwd=repo_dir)
+        run_checked(["git", "checkout", branch], cwd=repo_dir)
+        base_ref = f"{request['base_branch']}:refs/remotes/origin/{request['base_branch']}"
+        run_checked(["git", "fetch", "origin", base_ref], cwd=repo_dir)
+        start_head = run_checked(["git", "rev-parse", "HEAD"], cwd=repo_dir).stdout.strip()
+        base_head = run_checked(
+            ["git", "rev-parse", f"origin/{request['base_branch']}"], cwd=repo_dir
         ).stdout.strip()
-    )
-    if remote_exists:
-        run_checked(
-            [
-                "git",
-                "clone",
-                "--branch",
-                branch,
-                "--single-branch",
-                f"https://github.com/{request['repository']}.git",
-                str(repo_dir),
-            ],
-            timeout=300,
-        )
-    else:
-        run_checked(
-            [
-                "git",
-                "clone",
-                "--branch",
-                request["base_branch"],
-                "--single-branch",
-                f"https://github.com/{request['repository']}.git",
-                str(repo_dir),
-            ],
-            timeout=300,
-        )
-        run_checked(["git", "checkout", "-b", branch], cwd=repo_dir)
-    run_checked(["git", "checkout", branch], cwd=repo_dir)
-    start_head = run_checked(["git", "rev-parse", "HEAD"], cwd=repo_dir).stdout.strip()
-    config = load_config(None)
-    model = config["roles"][role]["model"]
-    run_logged(
-        ["kimi", "--output-format", "stream-json", "-m", model, "-p", implement_prompt(request)],
-        cwd=repo_dir,
-        stdout_path=workspace / "implementation.jsonl",
-        stderr_path=workspace / "implementation.stderr.log",
-        timeout=int(request["agent_timeout_seconds"]),
-    )
-    current_branch = run_checked(["git", "branch", "--show-current"], cwd=repo_dir).stdout.strip()
-    if current_branch != branch:
-        raise FleetError(f"开发 Agent 切换了分支：{current_branch}")
-    changes = run_checked(["git", "status", "--porcelain"], cwd=repo_dir).stdout.strip()
-    head = run_checked(["git", "rev-parse", "HEAD"], cwd=repo_dir).stdout.strip()
-    if changes:
-        run_checked(["git", "add", "-A"], cwd=repo_dir)
-        run_checked(
-            [
-                "git",
-                "commit",
-                "-m",
-                f"feat({request['task_id']}): {request['task']['title']}\n\n"
-                f"Issue: #{request['issue_number']}",
-            ],
-            cwd=repo_dir,
-        )
-    head = run_checked(["git", "rev-parse", "HEAD"], cwd=repo_dir).stdout.strip()
-    if head == start_head:
-        raise FleetError(f"{role} Agent 没有产生新提交")
-    if request.get("test_command"):
+        result = {
+            "branch": branch,
+            "head_commit": start_head,
+            "workspace": str(workspace),
+            "role": role,
+        }
+        if (
+            request.get("resume")
+            and start_head != base_head
+            and start_head != request.get("previous_head_commit")
+        ):
+            return result
+        config = load_config(None)
+        model = config["roles"][role]["model"]
         run_logged(
-            ["bash", "-lc", request["test_command"]],
+            [
+                "kimi",
+                "--output-format",
+                "stream-json",
+                "-m",
+                model,
+                "-p",
+                implement_prompt(request),
+            ],
             cwd=repo_dir,
-            stdout_path=workspace / "tests.log",
-            stderr_path=workspace / "tests.stderr.log",
+            stdout_path=workspace / "implementation.jsonl",
+            stderr_path=workspace / "implementation.stderr.log",
             timeout=int(request["agent_timeout_seconds"]),
         )
-    run_checked(["git", "push", "--set-upstream", "origin", branch], cwd=repo_dir, timeout=180)
-    return {
-        "branch": branch,
-        "head_commit": head,
-        "workspace": str(workspace),
-        "role": role,
-    }
+        current_branch = run_checked(
+            ["git", "branch", "--show-current"], cwd=repo_dir
+        ).stdout.strip()
+        if current_branch != branch:
+            raise FleetError(f"开发 Agent 切换了分支：{current_branch}")
+        changes = run_checked(["git", "status", "--porcelain"], cwd=repo_dir).stdout.strip()
+        if changes:
+            run_checked(["git", "add", "-A"], cwd=repo_dir)
+            run_checked(
+                [
+                    "git",
+                    "commit",
+                    "-m",
+                    f"feat({request['task_id']}): {request['task']['title']}\n\n"
+                    f"Issue: #{request['issue_number']}",
+                ],
+                cwd=repo_dir,
+            )
+        head = run_checked(["git", "rev-parse", "HEAD"], cwd=repo_dir).stdout.strip()
+        if head == start_head:
+            raise FleetError(f"{role} Agent 没有产生新提交")
+        if request.get("test_command"):
+            run_logged(
+                ["bash", "-lc", request["test_command"]],
+                cwd=repo_dir,
+                stdout_path=workspace / "tests.log",
+                stderr_path=workspace / "tests.stderr.log",
+                timeout=int(request["agent_timeout_seconds"]),
+                untrusted=True,
+            )
+        run_checked(["git", "push", "--set-upstream", "origin", branch], cwd=repo_dir, timeout=180)
+        result["head_commit"] = head
+        return result
 
 
 def review_prompt(request: dict[str, Any]) -> str:
-    task = request["task"]
-    context = request["context"]
-    test_text = request.get("test_command") or "根据项目约定选择相关测试；纯文档改动可以说明原因"
     return f"""你是独立代码审查者，审查 {request["role"]} 候选提交 {request["head_commit"]}。
 PR：{request["pr_url"]}，基线分支：{request["base_branch"]}。
+本任务标题：{request["task"]["title"]}
 
-原始需求：
-{context["issue_body"]}
-
-共享契约：
-{context["shared_context"]}
-
-本任务目标与验收标准：
-{task["goal"]}
-
-审查 `git diff origin/{request["base_branch"]}...HEAD` 和必要的上下文代码，检查正确性、回归、
-安全性、契约一致性和测试。验证要求：{test_text}。
-只读代码和运行测试，不得修改候选代码、提交、push 或 merge。
+{render_shared_context(request)}
+外层脚本已生成 candidate.diff，并执行测试后生成 test-result.json、tests.log 和
+ tests.stderr.log。只读取这些给定 diff、必要的文件上下文和测试结果进行审查。
+不得运行测试或 Shell 命令，不得修改候选代码、提交、push、审批或 merge。
+检查正确性、回归、安全性、契约一致性和测试证据。
 
 最终只输出 json 代码块：
 ```json
@@ -758,98 +874,216 @@ PR：{request["pr_url"]}，基线分支：{request["base_branch"]}。
 """
 
 
-def run_review(request: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
-    workspace = (
-        remote_root()
-        / "reviews"
-        / f"i{request['issue_number']}-{request['task_id']}"
-        / f"round-{request['round']}"
+def pull_number(pr_url: str) -> str:
+    match = re.search(r"/pull/(\d+)", pr_url)
+    if not match:
+        raise FleetError(f"无效 PR URL：{pr_url}")
+    return match.group(1)
+
+
+def find_native_review(
+    config: dict[str, Any], pr_url: str, head_commit: str
+) -> dict[str, Any] | None:
+    reviews = json.loads(
+        run_checked(
+            [
+                "gh",
+                "api",
+                f"repos/{config['repository']}/pulls/{pull_number(pr_url)}/reviews?per_page=100",
+            ]
+        ).stdout
     )
-    workspace.mkdir(parents=True, exist_ok=True, mode=0o700)
-    repo_dir = workspace / "repo"
-    run_checked(
-        [
-            "git",
-            "clone",
-            "--branch",
-            request["branch"],
-            "--single-branch",
-            f"https://github.com/{request['repository']}.git",
-            str(repo_dir),
+    matching = [
+        item
+        for item in reviews
+        if item.get("user", {}).get("login") == reviewer_login(config)
+        and item.get("commit_id") == head_commit
+        and item.get("state") in {"APPROVED", "CHANGES_REQUESTED"}
+    ]
+    if not matching:
+        return None
+    native = matching[-1]
+    approved = native["state"] == "APPROVED"
+    return {
+        "verdict": "APPROVE" if approved else "REQUEST_CHANGES",
+        "summary": native.get("body") or "复用已提交的 GitHub 原生审查",
+        "findings": []
+        if approved
+        else [
+            {
+                "severity": "major",
+                "file": "pull-request",
+                "reason": "GitHub 原生审查要求修改",
+                "suggestion": native.get("body") or "查看原生审查意见",
+            }
         ],
-        timeout=300,
-    )
-    base_ref = f"{request['base_branch']}:refs/remotes/origin/{request['base_branch']}"
-    run_checked(["git", "fetch", "origin", base_ref], cwd=repo_dir)
+        "head_commit": head_commit,
+        "created_at": native.get("submitted_at") or utc_now(),
+        "raw_output": native.get("body") or "",
+        "github_user": reviewer_login(config),
+        "native_state": native["state"],
+    }
+
+
+def assert_candidate_unchanged(request: dict[str, Any], repo_dir: Path) -> None:
+    if run_checked(["git", "status", "--porcelain"], cwd=repo_dir).stdout.strip():
+        raise FleetError("审查或测试修改了候选工作区，审查结果无效")
     current = run_checked(["git", "rev-parse", "HEAD"], cwd=repo_dir).stdout.strip()
     if current != request["head_commit"]:
-        raise FleetError("审查前远端候选提交已变化")
-    run_logged(
+        raise FleetError("审查或测试改变了本地 HEAD，审查结果无效")
+    remote = run_checked(
         [
-            "kiro-cli",
-            "chat",
-            "--v3",
-            "--no-interactive",
-            "--workspace-trust=untrusted",
-            "--trust-tools=fs_read,execute_bash",
-            "--model",
-            config["roles"]["reviewer"]["model"],
-            review_prompt(request),
+            "git",
+            "ls-remote",
+            "--heads",
+            f"https://github.com/{request['repository']}.git",
+            f"refs/heads/{request['branch']}",
         ],
         cwd=repo_dir,
-        stdout_path=workspace / "review-output.txt",
-        stderr_path=workspace / "review-stderr.log",
-        timeout=int(request["agent_timeout_seconds"]),
+    ).stdout.strip()
+    remote_head = remote.split()[0] if remote else ""
+    if remote_head != request["head_commit"]:
+        raise FleetError("审查期间远端候选提交已变化")
+
+
+def run_review_tests(request: dict[str, Any], workspace: Path, repo_dir: Path) -> dict[str, str]:
+    result = {"status": "skipped", "command": request.get("test_command") or ""}
+    if request.get("test_command"):
+        try:
+            run_logged(
+                ["bash", "-lc", request["test_command"]],
+                cwd=repo_dir,
+                stdout_path=workspace / "tests.log",
+                stderr_path=workspace / "tests.stderr.log",
+                timeout=int(request["agent_timeout_seconds"]),
+                untrusted=True,
+            )
+            result["status"] = "passed"
+        except FleetError:
+            result["status"] = "failed"
+    else:
+        (workspace / "tests.log").write_text("未提供测试命令，外层未执行测试。\n")
+        (workspace / "tests.stderr.log").write_text("")
+    (workspace / "test-result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2))
+    return result
+
+
+def run_review(request: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
+    lock_path = (
+        remote_root() / "locks" / f"review-i{request['issue_number']}-{request['task_id']}.lock"
     )
-    if run_checked(["git", "status", "--porcelain"], cwd=repo_dir).stdout.strip():
-        raise FleetError("Reviewer 修改了候选工作区，审查结果无效")
-    review = parse_review((workspace / "review-output.txt").read_text(), request["head_commit"])
-    review["github_user"] = run_checked(["gh", "api", "user", "--jq", ".login"]).stdout.strip()
-    expected_user = reviewer_login(config)
-    if review["github_user"] != expected_user:
-        raise FleetError(f"Reviewer GitHub 身份错误：{review['github_user']}，期望 {expected_user}")
-    review_arguments = [
-        "gh",
-        "pr",
-        "review",
-        request["pr_url"],
-        "--repo",
-        request["repository"],
-        "--approve" if review["verdict"] == "APPROVE" else "--request-changes",
-        "--body",
-        format_review(review),
-    ]
-    run_checked(review_arguments, timeout=60)
-    review["native_state"] = "APPROVED" if review["verdict"] == "APPROVE" else "CHANGES_REQUESTED"
-    return review
+    with exclusive_file_lock(lock_path):
+        existing = find_native_review(config, request["pr_url"], request["head_commit"])
+        if existing:
+            return existing
+        workspace = attempt_workspace(request, "reviews")
+        workspace.mkdir(parents=True, exist_ok=True, mode=0o700)
+        repo_dir = workspace / "repo"
+        run_checked(
+            [
+                "git",
+                "clone",
+                "--branch",
+                request["branch"],
+                "--single-branch",
+                f"https://github.com/{request['repository']}.git",
+                str(repo_dir),
+            ],
+            timeout=300,
+        )
+        base_ref = f"{request['base_branch']}:refs/remotes/origin/{request['base_branch']}"
+        run_checked(["git", "fetch", "origin", base_ref], cwd=repo_dir)
+        current = run_checked(["git", "rev-parse", "HEAD"], cwd=repo_dir).stdout.strip()
+        if current != request["head_commit"]:
+            raise FleetError("审查前远端候选提交已变化")
+        diff = run_checked(
+            ["git", "diff", f"origin/{request['base_branch']}...HEAD"], cwd=repo_dir
+        ).stdout
+        (workspace / "candidate.diff").write_text(diff)
+        test_result = run_review_tests(request, workspace, repo_dir)
+        assert_candidate_unchanged(request, repo_dir)
+        run_logged(
+            [
+                "kiro-cli",
+                "chat",
+                "--v3",
+                "--no-interactive",
+                "--workspace-trust=untrusted",
+                "--trust-tools=",
+                "--model",
+                config["roles"]["reviewer"]["model"],
+                review_prompt(request),
+            ],
+            cwd=repo_dir,
+            stdout_path=workspace / "review-output.txt",
+            stderr_path=workspace / "review-stderr.log",
+            timeout=int(request["agent_timeout_seconds"]),
+            untrusted=True,
+        )
+        assert_candidate_unchanged(request, repo_dir)
+        review = parse_review(
+            (workspace / "review-output.txt").read_text(), request["head_commit"]
+        )
+        if test_result["status"] == "failed" and review["verdict"] == "APPROVE":
+            review["verdict"] = "REQUEST_CHANGES"
+            review["native_state"] = "CHANGES_REQUESTED"
+            review["findings"] = [
+                {
+                    "severity": "blocker",
+                    "file": "test-result.json",
+                    "reason": "外层独立测试失败",
+                    "suggestion": "根据 tests.log 和 tests.stderr.log 修复后重新审查",
+                }
+            ]
+        review["github_user"] = run_checked(["gh", "api", "user", "--jq", ".login"]).stdout.strip()
+        expected_user = reviewer_login(config)
+        if review["github_user"] != expected_user:
+            raise FleetError(
+                f"Reviewer GitHub 身份错误：{review['github_user']}，期望 {expected_user}"
+            )
+        review_arguments = [
+            "gh",
+            "pr",
+            "review",
+            request["pr_url"],
+            "--repo",
+            request["repository"],
+            "--approve" if review["verdict"] == "APPROVE" else "--request-changes",
+            "--body",
+            format_review(review),
+        ]
+        run_checked(review_arguments, timeout=60)
+        review["native_state"] = (
+            "APPROVED" if review["verdict"] == "APPROVE" else "CHANGES_REQUESTED"
+        )
+        return review
 
 
-def ci_feedback(config: dict[str, Any], pr_url: str, repo_dir: Path) -> dict[str, Any] | None:
+def ci_feedback(
+    config: dict[str, Any], pr_url: str, repo_dir: Path, head_commit: str
+) -> dict[str, Any] | None:
     deadline = time.monotonic() + int(config["checks_timeout_seconds"])
     required = config["required_checks"]
     while True:
-        process = subprocess.run(
-            [
-                "gh",
-                "pr",
-                "checks",
-                pr_url,
-                "--repo",
-                config["repository"],
-                "--json",
-                "name,bucket,state,link,workflow",
-            ],
-            cwd=repo_dir,
-            capture_output=True,
-            text=True,
-            check=False,
+        payload = json.loads(
+            run_checked(
+                [
+                    "gh",
+                    "api",
+                    f"repos/{config['repository']}/commits/{head_commit}/check-runs",
+                ],
+                cwd=repo_dir,
+            ).stdout
         )
-        if process.returncode != 0:
-            if "no checks" not in (process.stderr + process.stdout).lower():
-                raise FleetError(f"读取 CI 失败：{process.stderr.strip()}")
-            checks = []
-        else:
-            checks = json.loads(process.stdout)
+        checks = [
+            {
+                "name": item.get("name"),
+                "bucket": check_run_bucket(item),
+                "state": item.get("conclusion") or item.get("status"),
+                "link": item.get("html_url"),
+            }
+            for item in payload.get("check_runs", [])
+        ]
         selected, missing = select_checks(checks, required)
         outcome = "pending" if missing else checks_outcome(selected)
         if outcome == "passed":
@@ -860,32 +1094,29 @@ def ci_feedback(config: dict[str, Any], pr_url: str, repo_dir: Path) -> dict[str
                     "severity": "blocker",
                     "file": check.get("name", "CI"),
                     "reason": f"CI 失败：{check.get('state')}",
-                    "suggestion": check.get("link", "查看 CI 日志"),
+                    "suggestion": check.get("link") or "查看 CI 日志",
                 }
                 for check in selected
                 if check.get("bucket") in {"fail", "cancel"}
             ]
             return {
                 "verdict": "REQUEST_CHANGES",
-                "summary": "必需 CI 失败",
+                "summary": f"候选 {head_commit} 的必需 CI 失败",
                 "findings": findings,
                 "reviewer": "ci",
             }
         if time.monotonic() >= deadline:
-            raise FleetError(f"等待必需 CI 超时，缺失：{sorted(missing)}")
+            raise FleetError(f"等待候选 {head_commit} 的必需 CI 超时，缺失：{sorted(missing)}")
         time.sleep(int(config["checks_poll_seconds"]))
 
 
 def verify_review(config: dict[str, Any], review: dict[str, Any], pr_url: str) -> None:
-    match = re.search(r"/pull/(\d+)", pr_url)
-    if not match:
-        raise FleetError(f"无效 PR URL：{pr_url}")
     reviews = json.loads(
         run_checked(
             [
                 "gh",
                 "api",
-                f"repos/{config['repository']}/pulls/{match.group(1)}/reviews?per_page=100",
+                f"repos/{config['repository']}/pulls/{pull_number(pr_url)}/reviews?per_page=100",
             ]
         ).stdout
     )
@@ -923,52 +1154,113 @@ def create_pr(config: dict[str, Any], repo_dir: Path, request: dict[str, Any]) -
         ],
         cwd=repo_dir,
     )
-    return result.stdout.strip()
+    return result.stdout.strip().splitlines()[-1]
+
+
+def get_pull_request(config: dict[str, Any], repo_dir: Path, pr_url: str) -> dict[str, Any]:
+    return json.loads(
+        run_checked(
+            [
+                "gh",
+                "pr",
+                "view",
+                pr_url,
+                "--repo",
+                config["repository"],
+                "--json",
+                "url,state,headRefOid,mergeable,mergeStateStatus,mergeCommit",
+            ],
+            cwd=repo_dir,
+        ).stdout
+    )
+
+
+def find_pull_request(
+    config: dict[str, Any], repo_dir: Path, branch: str
+) -> dict[str, Any] | None:
+    pulls = json.loads(
+        run_checked(
+            [
+                "gh",
+                "pr",
+                "list",
+                "--repo",
+                config["repository"],
+                "--head",
+                branch,
+                "--state",
+                "all",
+                "--limit",
+                "100",
+                "--json",
+                "url,state,headRefOid,mergeable,mergeStateStatus,mergeCommit",
+            ],
+            cwd=repo_dir,
+        ).stdout
+    )
+    return next(
+        (pull for pull in pulls if pull["state"] == "OPEN"),
+        next((pull for pull in pulls if pull["state"] == "MERGED"), None),
+    )
+
+
+def ensure_pr(config: dict[str, Any], repo_dir: Path, request: dict[str, Any]) -> dict[str, Any]:
+    existing = find_pull_request(config, repo_dir, request["branch"])
+    if existing:
+        return existing
+    try:
+        pr_url = create_pr(config, repo_dir, request)
+    except FleetError:
+        existing = find_pull_request(config, repo_dir, request["branch"])
+        if existing:
+            return existing
+        raise
+    return get_pull_request(config, repo_dir, pr_url)
 
 
 def merge_pull_request(
     config: dict[str, Any], repo_dir: Path, pr_url: str, head_commit: str
 ) -> str:
-    current = json.loads(
+    with exclusive_file_lock(remote_root() / "locks" / "merge.lock"):
+        current = get_pull_request(config, repo_dir, pr_url)
+        if current["state"] == "MERGED":
+            return current["mergeCommit"]["oid"]
+        if current["state"] != "OPEN" or current["headRefOid"] != head_commit:
+            raise FleetError("PR 状态或头提交在合并前发生变化")
+        comparison = json.loads(
+            run_checked(
+                [
+                    "gh",
+                    "api",
+                    f"repos/{config['repository']}/compare/"
+                    f"{config['base_branch']}...{head_commit}",
+                ],
+                cwd=repo_dir,
+            ).stdout
+        )
+        if int(comparison.get("behind_by", 0)) > 0 or current.get("mergeStateStatus") == "BEHIND":
+            raise IntegrationRequired("主线已更新；请同步最新基线、解决回归并重新测试和审查")
+        if current.get("mergeable") == "CONFLICTING" or current.get("mergeStateStatus") == "DIRTY":
+            raise IntegrationRequired("候选与最新主线存在冲突；请解决冲突并重新测试和审查")
         run_checked(
             [
                 "gh",
                 "pr",
-                "view",
+                "merge",
                 pr_url,
                 "--repo",
                 config["repository"],
-                "--json",
-                "state,headRefOid,mergeable",
+                "--merge",
+                "--match-head-commit",
+                head_commit,
             ],
             cwd=repo_dir,
-        ).stdout
-    )
-    if current["state"] != "OPEN" or current["headRefOid"] != head_commit:
-        raise FleetError("PR 状态或头提交在合并前发生变化")
-    run_checked(
-        ["gh", "pr", "merge", pr_url, "--repo", config["repository"], "--merge"],
-        cwd=repo_dir,
-        timeout=180,
-    )
-    merged = json.loads(
-        run_checked(
-            [
-                "gh",
-                "pr",
-                "view",
-                pr_url,
-                "--repo",
-                config["repository"],
-                "--json",
-                "state,mergeCommit",
-            ],
-            cwd=repo_dir,
-        ).stdout
-    )
-    if merged["state"] != "MERGED":
-        raise FleetError("PR 未进入 MERGED 状态")
-    return merged["mergeCommit"]["oid"]
+            timeout=180,
+        )
+        merged = get_pull_request(config, repo_dir, pr_url)
+        if merged["state"] != "MERGED":
+            raise FleetError("PR 未进入 MERGED 状态")
+        return merged["mergeCommit"]["oid"]
 
 
 def run_task(
@@ -985,80 +1277,173 @@ def run_task(
     branch = branch_name(issue_number, task_id)
     feedback = task_row.get("feedback")
     pr_url = task_row.get("pr_url")
+    head_commit = task_row.get("head_commit")
+    phase = task_row.get("phase") or "pending"
+    round_number = int(task_row["round"])
+    resume_implementation = phase == "implementing"
     max_rounds = int(config["review_rounds"])
-    last_round = int(task_row["round"])
+
+    def request_for_task() -> dict[str, Any]:
+        return {
+            "repository": config["repository"],
+            "base_branch": config["base_branch"],
+            "issue_number": issue_number,
+            "task_id": task_id,
+            "role": role,
+            "task": task,
+            "context": context,
+            "branch": branch,
+            "round": round_number,
+            "feedback": feedback,
+            "test_command": task.get("test_command"),
+            "agent_timeout_seconds": config["agent_timeout_seconds"],
+        }
+
+    def finish_merge(merge_commit: str) -> None:
+        store.update_task(issue_number, task_id, status="merged", phase="merged", error=None)
+        store.event("task.merged", {"merge_commit": merge_commit}, issue_number, task_id)
+        message = (
+            f"✅ Task `{task_id}`（{role}）已合并：{pr_url}\n"
+            f"Merge commit: `{merge_commit}`"
+        )
+        comment_issue(config, issue_number, message)
+
     try:
-        for round_number in range(last_round + 1, max_rounds + 1):
-            store.update_task(
-                issue_number,
-                task_id,
-                status="running",
-                round=round_number,
-                error=None,
-                feedback=feedback,
-            )
-            store.event("task.implementing", {"round": round_number}, issue_number, task_id)
-            request = {
-                "repository": config["repository"],
-                "base_branch": config["base_branch"],
-                "issue_number": issue_number,
-                "task_id": task_id,
-                "role": role,
-                "task": task,
-                "context": context,
-                "branch": branch,
-                "round": round_number,
-                "feedback": feedback,
-                "test_command": task.get("test_command"),
-                "agent_timeout_seconds": config["agent_timeout_seconds"],
-            }
-            target_role = role
-            target_script = shlex.quote(str(remote_script(config, target_role)))
-            implemented = json.loads(
-                run_checked(
-                    ssh_to_role(config, target_role)
-                    + [f"python3.12 {target_script} remote-implement"],
-                    input_text=json.dumps(request),
-                    timeout=int(config["agent_timeout_seconds"]) + 300,
-                )
-                .stdout.strip()
-                .splitlines()[-1]
-            )
-            head_commit = implemented["head_commit"]
-            if not pr_url:
-                pr_url = create_pr(config, repo_dir, request)
-            store.update_task(issue_number, task_id, pr_url=pr_url, head_commit=head_commit)
-            review_request = {**request, "pr_url": pr_url, "head_commit": head_commit}
-            review_script = shlex.quote(str(remote_script(config, "reviewer")))
-            review_output = run_checked(
-                ssh_to_role(config, "reviewer") + [f"python3.12 {review_script} remote-review"],
-                input_text=json.dumps(review_request),
-                timeout=int(config["agent_timeout_seconds"]) + 300,
-            ).stdout.strip()
-            review = parse_review(review_output, head_commit)
-            verify_review(config, review, pr_url)
-            store.event("review.completed", review, issue_number, task_id)
-            feedback_text = json.dumps(
-                {k: v for k, v in review.items() if k != "raw_output"}, ensure_ascii=False, indent=2
-            )
-            if review["verdict"] == "APPROVE":
-                ci_review = ci_feedback(config, pr_url, repo_dir)
-                if ci_review is None:
-                    merge_commit = merge_pull_request(config, repo_dir, pr_url, head_commit)
-                    store.update_task(issue_number, task_id, status="merged", error=None)
-                    store.event(
-                        "task.merged", {"merge_commit": merge_commit}, issue_number, task_id
+        while True:
+            if phase == "pending":
+                if round_number >= max_rounds:
+                    store.update_task(
+                        issue_number, task_id, status="failed", error="达到最大审查轮次仍未通过"
                     )
-                    message = (
-                        f"✅ Task `{task_id}`（{role}）已合并：{pr_url}\n"
-                        f"Merge commit: `{merge_commit}`"
-                    )
-                    comment_issue(config, issue_number, message)
                     return
-                feedback_text = json.dumps(ci_review, ensure_ascii=False, indent=2)
-            feedback = feedback_text
-            store.update_task(issue_number, task_id, status="pending", feedback=feedback)
-        store.update_task(issue_number, task_id, status="failed", error="达到最大审查轮次仍未通过")
+                round_number += 1
+                phase = "implementing"
+                resume_implementation = False
+                store.update_task(
+                    issue_number,
+                    task_id,
+                    status="running",
+                    round=round_number,
+                    phase=phase,
+                    error=None,
+                    feedback=feedback,
+                )
+                store.event(
+                    "task.implementing", {"round": round_number}, issue_number, task_id
+                )
+            request = request_for_task()
+            store.update_task(issue_number, task_id, status="running", phase=phase)
+            if phase == "implementing":
+                request.update(
+                    {
+                        "attempt_id": uuid.uuid4().hex,
+                        "resume": resume_implementation,
+                        "previous_head_commit": head_commit,
+                    }
+                )
+                store.update_task(
+                    issue_number, task_id, attempt_id=request["attempt_id"], phase="implementing"
+                )
+                target_script = shlex.quote(str(remote_script(config, role)))
+                implemented = json.loads(
+                    run_checked(
+                        ssh_to_role(config, role)
+                        + [f"python3.12 {target_script} remote-implement"],
+                        input_text=json.dumps(request),
+                        timeout=int(config["agent_timeout_seconds"]) + 300,
+                    )
+                    .stdout.strip()
+                    .splitlines()[-1]
+                )
+                head_commit = implemented["head_commit"]
+                phase = "pushed"
+                resume_implementation = False
+                store.update_task(
+                    issue_number, task_id, head_commit=head_commit, phase=phase, error=None
+                )
+            if phase == "pushed":
+                pull = ensure_pr(config, repo_dir, request)
+                pr_url = pull["url"]
+                if pull["state"] == "MERGED":
+                    finish_merge(pull["mergeCommit"]["oid"])
+                    return
+                if pull["state"] != "OPEN":
+                    raise FleetError("任务 PR 已关闭且未合并")
+                phase = "reviewing"
+                store.update_task(issue_number, task_id, pr_url=pr_url, phase=phase)
+            elif pr_url:
+                pull = get_pull_request(config, repo_dir, pr_url)
+                if pull["state"] == "MERGED":
+                    finish_merge(pull["mergeCommit"]["oid"])
+                    return
+            if phase == "reviewing":
+                review_request = {
+                    **request,
+                    "attempt_id": uuid.uuid4().hex,
+                    "pr_url": pr_url,
+                    "head_commit": head_commit,
+                }
+                review_script = shlex.quote(str(remote_script(config, "reviewer")))
+                review_output = run_checked(
+                    ssh_to_role(config, "reviewer")
+                    + [f"python3.12 {review_script} remote-review"],
+                    input_text=json.dumps(review_request),
+                    timeout=int(config["agent_timeout_seconds"]) + 300,
+                ).stdout.strip()
+                review = parse_review(review_output, head_commit)
+                verify_review(config, review, pr_url)
+                store.event("review.completed", review, issue_number, task_id)
+                if review["verdict"] != "APPROVE":
+                    feedback = json.dumps(
+                        {k: v for k, v in review.items() if k != "raw_output"},
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                    phase = "pending"
+                    store.update_task(
+                        issue_number, task_id, status="pending", phase=phase, feedback=feedback
+                    )
+                    continue
+                phase = "checks"
+                store.update_task(issue_number, task_id, phase=phase)
+            if phase == "checks":
+                ci_review = ci_feedback(config, pr_url, repo_dir, head_commit)
+                if ci_review is not None:
+                    feedback = json.dumps(ci_review, ensure_ascii=False, indent=2)
+                    phase = "pending"
+                    store.update_task(
+                        issue_number, task_id, status="pending", phase=phase, feedback=feedback
+                    )
+                    continue
+                phase = "merging"
+                store.update_task(issue_number, task_id, phase=phase)
+            if phase == "merging":
+                try:
+                    merge_commit = merge_pull_request(config, repo_dir, pr_url, head_commit)
+                except IntegrationRequired as error:
+                    feedback = json.dumps(
+                        {
+                            "verdict": "REQUEST_CHANGES",
+                            "summary": "合并前主线检查未通过",
+                            "findings": [
+                                {
+                                    "severity": "blocker",
+                                    "file": "integration",
+                                    "reason": str(error),
+                                    "suggestion": "同步最新主线后重新实现、测试和审查",
+                                }
+                            ],
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                    phase = "pending"
+                    store.update_task(
+                        issue_number, task_id, status="pending", phase=phase, feedback=feedback
+                    )
+                    continue
+                finish_merge(merge_commit)
+                return
     except Exception as error:
         store.update_task(issue_number, task_id, status="failed", error=str(error))
         store.event("task.failed", {"error": str(error)}, issue_number, task_id)
@@ -1077,6 +1462,16 @@ def ssh_to_role(config: dict[str, Any], role: str) -> list[str]:
         "ConnectTimeout=10",
         config["roles"][role]["target"],
     ]
+
+
+def issue_failure_comment(issue_number: int, error: Exception) -> str:
+    category = type(error).__name__
+    unit = f"agentscompare-fleet-issue-{issue_number}"
+    return (
+        f"❌ 远程流水线失败（{category}）。请检查该任务的本地持久化状态和 systemd 日志：\n"
+        f"`journalctl --user -u {unit}`\n"
+        "详细异常仅保留在控制器日志中，避免在 Issue 中泄露内部路径或敏感信息。"
+    )
 
 
 def execute_issue(config: dict[str, Any], issue_number: int) -> None:
@@ -1145,7 +1540,7 @@ def execute_issue(config: dict[str, Any], issue_number: int) -> None:
         store.update_issue(issue_number, status="failed", error=str(error))
         store.event("issue.failed", {"error": str(error)}, issue_number)
         try:
-            comment_issue(config, issue_number, f"❌ 远程流水线失败：\n\n```text\n{error}\n```")
+            comment_issue(config, issue_number, issue_failure_comment(issue_number, error))
         except Exception:
             pass
 
@@ -1216,9 +1611,9 @@ def ensure_labels(config: dict[str, Any]) -> None:
 def run_daemon(config: dict[str, Any]) -> None:
     store = Store()
     ensure_labels(config)
-    active_issue_recovery(store, config)
     while True:
         try:
+            active_issue_recovery(store, config)
             issues = json.loads(
                 run_checked(
                     [
@@ -1251,7 +1646,7 @@ def run_daemon(config: dict[str, Any]) -> None:
                 if store.active_count() >= int(config["max_parallel_issues"]):
                     break
                 number = row["number"]
-                store.update_issue(number, status="dispatching")
+                store.update_issue(number, status="dispatching", dispatched_at=utc_now())
                 try:
                     run_checked(
                         [
@@ -1281,9 +1676,17 @@ def run_daemon(config: dict[str, Any]) -> None:
 
 def active_issue_recovery(store: Store, config: dict[str, Any]) -> None:
     with store.connect() as db:
-        rows = db.execute(
-            "SELECT number FROM issues WHERE status IN ('dispatching','planning','running')"
-        ).fetchall()
+        rows = [
+            dict(row)
+            for row in db.execute(
+                "SELECT number,status,recovery_count,dispatched_at FROM issues "
+                "WHERE status IN ('dispatching','planning','running')"
+            ).fetchall()
+        ]
+    grace_seconds = int(
+        config.get("issue_start_grace_seconds", max(60, int(config["poll_seconds"]) * 3))
+    )
+    max_recoveries = int(config.get("max_issue_recoveries", 3))
     for row in rows:
         number = row["number"]
         active = subprocess.run(
@@ -1292,14 +1695,32 @@ def active_issue_recovery(store: Store, config: dict[str, Any]) -> None:
             text=True,
             check=False,
         ).stdout.strip()
-        if active != "active":
-            with store.connect() as db:
-                db.execute(
-                    "UPDATE tasks SET status='pending' WHERE issue_number=? AND status IN "
-                    "('starting','running')",
-                    (number,),
-                )
-            store.update_issue(number, status="queued", error="控制器重启后重新接管")
+        if active in {"active", "activating"}:
+            continue
+        dispatched_at = row.get("dispatched_at")
+        if dispatched_at:
+            elapsed = (datetime.now(UTC) - datetime.fromisoformat(dispatched_at)).total_seconds()
+            if elapsed < grace_seconds:
+                continue
+        recovery_count = int(row["recovery_count"])
+        if recovery_count >= max_recoveries:
+            message = f"Issue 执行单元连续恢复 {recovery_count} 次后仍退出，已停止自动恢复"
+            store.update_issue(number, status="failed", error=message)
+            store.event("issue.recovery_exhausted", {"recoveries": recovery_count}, number)
+            continue
+        with store.connect() as db:
+            db.execute(
+                "UPDATE tasks SET status='pending' WHERE issue_number=? AND status IN "
+                "('starting','running')",
+                (number,),
+            )
+        store.update_issue(
+            number,
+            status="queued",
+            error="执行单元非活跃，保留任务阶段并重新接管",
+            recovery_count=recovery_count + 1,
+        )
+        store.event("issue.recovered", {"recovery": recovery_count + 1}, number)
 
 
 def controller_ssh(config: dict[str, Any]) -> list[str]:
@@ -1378,14 +1799,58 @@ Environment=PYTHONUNBUFFERED=1
 [Install]
 WantedBy=default.target
 """
-    command = "install -D -m 0644 /dev/stdin ~/.config/systemd/user/agentscompare-fleet.service"
-    run_checked(controller_ssh(config) + [command], input_text=unit)
-    run_checked(controller_ssh(config) + ["systemctl", "--user", "daemon-reload"])
-    run_checked(
-        controller_ssh(config)
-        + ["systemctl", "--user", "enable", "--now", "agentscompare-fleet.service"]
-    )
-    print("service enabled: agentscompare-fleet.service")
+    encoded_unit = base64.b64encode(unit.encode()).decode()
+    remote_script_body = f"""set -euo pipefail
+user="$(id -un)"
+unit_path="$HOME/.config/systemd/user/agentscompare-fleet.service"
+backup="$(mktemp)"
+temporary="$(mktemp)"
+had_unit=0
+was_enabled="$(systemctl --user is-enabled agentscompare-fleet.service 2>/dev/null || true)"
+was_active="$(systemctl --user is-active agentscompare-fleet.service 2>/dev/null || true)"
+if [ -f "$unit_path" ]; then
+    cp "$unit_path" "$backup"
+    had_unit=1
+fi
+rollback() {{
+    status=$?
+    if [ "$status" -ne 0 ]; then
+        if [ "$had_unit" -eq 1 ]; then
+            cp "$backup" "$unit_path"
+        else
+            rm -f "$unit_path"
+        fi
+        systemctl --user daemon-reload || true
+        if [ "$was_enabled" = "enabled" ]; then
+            systemctl --user enable agentscompare-fleet.service || true
+        else
+            systemctl --user disable agentscompare-fleet.service || true
+        fi
+        if [ "$was_active" = "active" ]; then
+            systemctl --user start agentscompare-fleet.service || true
+        else
+            systemctl --user stop agentscompare-fleet.service || true
+        fi
+    fi
+    rm -f "$backup" "$temporary"
+    exit "$status"
+}}
+trap rollback EXIT
+loginctl enable-linger "$user"
+linger="$(loginctl show-user "$user" -p Linger --value)"
+if [ "$linger" != "yes" ]; then
+    printf 'loginctl enable-linger 未生效，当前 Linger=%s\n' "$linger" >&2
+    exit 1
+fi
+printf '%s' '{encoded_unit}' | base64 --decode > "$temporary"
+install -D -m 0644 "$temporary" "$unit_path"
+systemctl --user daemon-reload
+systemctl --user enable --now agentscompare-fleet.service
+trap - EXIT
+rm -f "$backup" "$temporary"
+"""
+    run_checked(controller_ssh(config) + ["bash", "-s"], input_text=remote_script_body)
+    print("service enabled with linger: agentscompare-fleet.service")
 
 
 def setup_role_ssh(config: dict[str, Any], roles: list[str] | None = None) -> None:
@@ -1473,6 +1938,11 @@ def doctor(config: dict[str, Any]) -> None:
             f"git --version && tmux -V && python3.12 --version && "
             f"{cli_path} --version && gh api user --jq .login"
         )
+        if role == "controller":
+            command += (
+                " && test \"$(loginctl show-user \"$(id -un)\" -p Linger --value)\" = yes"
+                " || { printf 'controller linger 未启用\\n' >&2; exit 1; }"
+            )
         try:
             result = run_checked(local_ssh(config, role) + [command], timeout=30)
             print(f"{role} ({role_config['target']}): OK\n{result.stdout}")
@@ -1536,7 +2006,9 @@ def main() -> None:
         elif arguments.command == "daemon":
             run_daemon(config)
         elif arguments.command == "run-issue":
-            execute_issue(config, arguments.issue_number)
+            lock_path = remote_root() / "locks" / f"issue-{arguments.issue_number}.lock"
+            with exclusive_file_lock(lock_path):
+                execute_issue(config, arguments.issue_number)
         elif arguments.command == "remote-implement":
             result = run_implement(json.load(sys.stdin))
             print(json.dumps(result, ensure_ascii=False))
@@ -1576,11 +2048,11 @@ def handle_remote_retry(issue_number: int) -> None:
     store = Store()
     with store.connect() as db:
         db.execute(
-            "UPDATE tasks SET status='pending',round=0,error=NULL "
-            "WHERE issue_number=? AND status='failed'",
+            "UPDATE tasks SET status='pending',round=0,phase='pending',attempt_id=NULL,"
+            "error=NULL WHERE issue_number=? AND status='failed'",
             (issue_number,),
         )
-    store.update_issue(issue_number, status="queued", error=None)
+    store.update_issue(issue_number, status="queued", error=None, recovery_count=0)
 
 
 if __name__ == "__main__":
