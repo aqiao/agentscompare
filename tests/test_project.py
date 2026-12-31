@@ -166,6 +166,30 @@ def test_origin_head_takes_precedence_over_local_branch(workspace, cli_env):
     assert json.loads(proc.stdout)["data"]["default_branch"] == "release"
 
 
+@pytest.mark.plan("A-03-AC2")
+def test_local_default_branch_with_same_named_tag(workspace, cli_env):
+    project = init_repo(workspace / "projects" / "demo")
+    git(project, "tag", "main")
+
+    proc = run_cli("--json", "project", "add", str(project), env_extra=cli_env)
+
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout)["data"]["default_branch"] == "main"
+
+
+@pytest.mark.plan("A-03-AC2")
+def test_origin_default_branch_with_ambiguous_local_branch(workspace, cli_env):
+    project = init_repo(workspace / "projects" / "demo")
+    git(project, "update-ref", "refs/remotes/origin/main", "HEAD")
+    git(project, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+    git(project, "branch", "origin/main", "main")
+
+    proc = run_cli("--json", "project", "add", str(project), env_extra=cli_env)
+
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout)["data"]["default_branch"] == "main"
+
+
 @pytest.mark.plan("A-03-AC3")
 def test_registered_project_is_invisible_to_outer_git_status(workspace, cli_env):
     init_repo(workspace, commit=False)

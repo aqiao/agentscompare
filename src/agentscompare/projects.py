@@ -44,15 +44,15 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 def _default_branch(repo: Path) -> str:
-    origin_head = _git(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
+    origin_head = _git(repo, "symbolic-ref", "refs/remotes/origin/HEAD")
     if origin_head.returncode == 0:
-        branch = origin_head.stdout.strip().removeprefix("origin/")
+        branch = origin_head.stdout.strip().removeprefix("refs/remotes/origin/")
         if branch:
             return branch
 
-    local_head = _git(repo, "symbolic-ref", "--short", "HEAD")
+    local_head = _git(repo, "symbolic-ref", "HEAD")
     if local_head.returncode == 0 and local_head.stdout.strip():
-        return local_head.stdout.strip()
+        return local_head.stdout.strip().removeprefix("refs/heads/")
 
     raise AgentsCompareError(
         "project_default_branch_unknown",
