@@ -212,6 +212,47 @@ def test_failed_artifact_insert_removes_renamed_target(db, runtime_dir, monkeypa
 
 
 @pytest.mark.plan("A-02-AC1")
+def test_failed_commit_removes_target_and_rolls_back(db, runtime_dir):
+    def deny_commit(action, _arg1, _arg2, _database, _trigger):
+        if action == sqlite3.SQLITE_COMMIT:
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    db.set_authorizer(deny_commit)
+    try:
+        with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+            write_artifact(
+                db, "run-1", "output.log", b"content", "raw_log", runtime_dir=runtime_dir
+            )
+    finally:
+        db.set_authorizer(None)
+
+    directory = runtime_dir / "runs" / "run-1"
+    assert not db.in_transaction
+    assert not (directory / "output.log").exists()
+    assert list(directory.glob(".*.tmp")) == []
+    assert db.execute("SELECT COUNT(*) FROM artifact").fetchone()[0] == 0
+
+
+@pytest.mark.plan("A-02-AC1")
+def test_interrupt_after_link_removes_unregistered_target(db, runtime_dir, monkeypatch):
+    real_link = os.link
+
+    def interrupt_after_link(source, destination):
+        real_link(source, destination)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(artifacts.os, "link", interrupt_after_link)
+    with pytest.raises(KeyboardInterrupt):
+        write_artifact(db, "run-1", "output.log", b"content", "raw_log", runtime_dir=runtime_dir)
+
+    directory = runtime_dir / "runs" / "run-1"
+    assert not (directory / "output.log").exists()
+    assert list(directory.glob(".*.tmp")) == []
+    assert db.execute("SELECT COUNT(*) FROM artifact").fetchone()[0] == 0
+
+
+@pytest.mark.plan("A-02-AC1")
 def test_interrupt_after_commit_preserves_target_and_record(db, runtime_dir, monkeypatch):
     real_transaction = artifacts.transaction
 

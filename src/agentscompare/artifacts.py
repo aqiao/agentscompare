@@ -239,6 +239,11 @@ def write_artifact(
                 os.close(fd)
             except OSError:
                 pass
+        if not published:
+            try:
+                published = os.path.samefile(temporary, target)
+            except OSError:
+                pass
         _discard(temporary)
         registered = record is not None and conn.execute(
             "SELECT 1 FROM artifact WHERE id = ?", (record.id,)
