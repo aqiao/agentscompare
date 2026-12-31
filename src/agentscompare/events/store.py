@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import sqlite3
 import tempfile
 from collections.abc import Iterable, Iterator
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -203,13 +205,30 @@ def _read_event_file(path: Path, run_id: str) -> list[dict]:
 
 
 def _open_append(path: Path) -> BinaryIO:
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, FILE_MODE)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags, FILE_MODE)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise AgentsCompareError(
+                "invalid_artifact_name", f"产物路径不能是符号链接：{path}"
+            ) from exc
+        raise
     try:
         os.fchmod(fd, FILE_MODE)
-        return os.fdopen(fd, "ab")
+        return os.fdopen(fd, "ab", buffering=0)
     except BaseException:
         os.close(fd)
         raise
+
+
+def _write_all(stream: BinaryIO, data: bytes) -> None:
+    remaining = memoryview(data)
+    while remaining:
+        written = os.write(stream.fileno(), remaining)
+        if written == 0:
+            raise OSError("事件文件写入没有进展")
+        remaining = remaining[written:]
 
 
 def _fsync_directory(path: Path) -> None:
@@ -290,6 +309,16 @@ class EventRecorder:
             )
 
         envelopes = _read_event_file(self.events_path, run_id)
+        indexed_row = conn.execute(
+            "SELECT MAX(sequence) AS max_sequence FROM event WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        if indexed_row["max_sequence"] is not None and indexed_row["max_sequence"] > len(
+            envelopes
+        ):
+            raise AgentsCompareError(
+                "events_corrupt",
+                "SQLite 中的事件 sequence 超过 events.jsonl，请先调用 regenerate_events",
+            )
         if envelopes:
             with transaction(conn):
                 for envelope in envelopes:
@@ -301,6 +330,7 @@ class EventRecorder:
         self._raw_offset = len(raw_data)
         self._closed = False
         self._streams_closed = False
+        self._rollback_failed = False
         self._raw_stream = _open_append(self.raw_path)
         try:
             self._events_stream = _open_append(self.events_path)
@@ -315,6 +345,8 @@ class EventRecorder:
         self.close()
 
     def _require_open(self) -> None:
+        if self._rollback_failed:
+            raise RuntimeError("EventRecorder 因文件回滚失败已失效")
         if self._closed or self._streams_closed:
             raise RuntimeError("EventRecorder 已关闭")
 
@@ -399,11 +431,9 @@ class EventRecorder:
                             hashlib.sha256(raw_line.data).hexdigest(),
                         ),
                     )
-                    self._raw_stream.write(raw_line.data + b"\n")
-                    self._raw_stream.flush()
+                    _write_all(self._raw_stream, raw_line.data + b"\n")
                 if events_data:
-                    self._events_stream.write(events_data)
-                    self._events_stream.flush()
+                    _write_all(self._events_stream, events_data)
                 for envelope in envelopes:
                     _insert_event(self.conn, envelope)
         except BaseException:
@@ -411,8 +441,10 @@ class EventRecorder:
                 (self._raw_stream, raw_size),
                 (self._events_stream, events_size),
             ):
-                stream.truncate(size)
-                stream.flush()
+                try:
+                    os.ftruncate(stream.fileno(), size)
+                except BaseException:
+                    self._rollback_failed = True
             raise
 
         if raw_line is not None:
@@ -435,6 +467,10 @@ class EventRecorder:
                 if not stream.closed:
                     stream.close()
             self._streams_closed = True
+
+        if self._rollback_failed:
+            self._closed = True
+            raise RuntimeError("EventRecorder 因文件回滚失败已失效，产物未登记")
 
         raw_id, raw_sha256, _ = _register_current_artifact(
             self.conn, self.run_id, RAW_EVENTS_NAME, "raw_log", self.runtime_dir
@@ -604,9 +640,13 @@ def regenerate_events(
                 len(envelopes),
             )
     except BaseException:
-        if artifact_id is not None:
-            conn.execute("DELETE FROM artifact WHERE id = ?", (artifact_id,))
-        _restore_events_file(events_path, previous_events_data)
+        try:
+            if previous_events_data is not None or artifact_id is not None:
+                _restore_events_file(events_path, previous_events_data)
+        finally:
+            if artifact_id is not None:
+                with suppress(Exception):
+                    conn.execute("DELETE FROM artifact WHERE id = ?", (artifact_id,))
         raise
 
     return RegenerateResult(selected.name, selected.version, len(envelopes), events_sha256)

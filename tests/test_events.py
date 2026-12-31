@@ -450,3 +450,208 @@ def test_regeneration_database_failure_restores_file_and_sqlite(
     regenerate_events(db, "run-1", runtime_dir=runtime_dir, replace=True)
     assert events_path.read_bytes() == original_bytes
     assert event_rows(db) == original_rows
+
+
+@pytest.mark.plan("A-07-AC1")
+@pytest.mark.parametrize("failure_stage", ["raw_write", "event_write", "event_insert"])
+def test_partial_file_failure_rolls_back_both_files_and_can_retry(
+    db, runtime_dir, monkeypatch, failure_stage
+):
+    recorder = EventRecorder(db, "run-1", runtime_dir=runtime_dir)
+    recorder.record_raw_line(b'{"value":1}', received_at=RECEIVED_AT)
+    directory = runtime_dir / "runs" / "run-1"
+    raw_path = directory / "raw-events.jsonl"
+    events_path = directory / "events.jsonl"
+    original_raw = raw_path.read_bytes()
+    original_events = events_path.read_bytes()
+    original_rows = event_rows(db)
+    original_write = event_store.os.write
+    original_insert = event_store._insert_event
+    failed = False
+
+    def fail_write(fd, data):
+        nonlocal failed
+        target = (
+            recorder._raw_stream if failure_stage == "raw_write" else recorder._events_stream
+        )
+        if not failed and fd == target.fileno():
+            failed = True
+            original_write(fd, data[:5])
+            raise OSError(28, "No space left on device")
+        return original_write(fd, data)
+
+    def fail_insert(conn, envelope, *, ignore=False):
+        if envelope["sequence"] == 2 and not ignore:
+            raise sqlite3.IntegrityError("forced event insert failure")
+        return original_insert(conn, envelope, ignore=ignore)
+
+    with monkeypatch.context() as patch:
+        if failure_stage == "event_insert":
+            patch.setattr(event_store, "_insert_event", fail_insert)
+        else:
+            patch.setattr(event_store.os, "write", fail_write)
+        with pytest.raises((OSError, sqlite3.IntegrityError)):
+            recorder.record_raw_line(b'{"value":2}', received_at=RECEIVED_AT)
+
+    assert raw_path.read_bytes() == original_raw
+    assert events_path.read_bytes() == original_events
+    assert event_rows(db) == original_rows
+    assert db.execute("SELECT COUNT(*) FROM raw_event_line").fetchone()[0] == 1
+
+    second = recorder.record_raw_line(b'{"value":2}', received_at=RECEIVED_AT)
+    assert [event["sequence"] for event in second] == [2]
+    recorder.close()
+    assert raw_path.read_bytes() == original_raw + b'{"value":2}\n'
+    assert [event["sequence"] for event in event_file_rows(events_path)] == [1, 2]
+    assert [row["sequence"] for row in event_rows(db)] == [1, 2]
+    assert [row["line_no"] for row in db.execute("SELECT * FROM raw_event_line")] == [1, 2]
+    with EventRecorder(db, "run-1", runtime_dir=runtime_dir):
+        pass
+
+
+@pytest.mark.plan("A-07-AC1")
+def test_rollback_failure_invalidates_recorder_and_still_truncates_other_file(
+    db, runtime_dir, monkeypatch
+):
+    recorder = EventRecorder(db, "run-1", runtime_dir=runtime_dir)
+    recorder.record_raw_line(b'{"value":1}', received_at=RECEIVED_AT)
+    directory = runtime_dir / "runs" / "run-1"
+    raw_path = directory / "raw-events.jsonl"
+    events_path = directory / "events.jsonl"
+    original_raw = raw_path.read_bytes()
+    original_events = events_path.read_bytes()
+    original_rows = event_rows(db)
+    original_write = event_store.os.write
+    original_ftruncate = event_store.os.ftruncate
+    failed = False
+
+    def fail_event_write(fd, data):
+        nonlocal failed
+        if not failed and fd == recorder._events_stream.fileno():
+            failed = True
+            original_write(fd, data[:5])
+            raise OSError(28, "No space left on device")
+        return original_write(fd, data)
+
+    def fail_raw_truncate(fd, size):
+        if fd == recorder._raw_stream.fileno():
+            raise OSError(5, "forced raw rollback failure")
+        return original_ftruncate(fd, size)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(event_store.os, "write", fail_event_write)
+        patch.setattr(event_store.os, "ftruncate", fail_raw_truncate)
+        with pytest.raises(OSError, match="No space"):
+            recorder.record_raw_line(b'{"value":2}', received_at=RECEIVED_AT)
+
+    assert raw_path.read_bytes() == original_raw + b'{"value":2}\n'
+    assert events_path.read_bytes() == original_events
+    assert event_rows(db) == original_rows
+    with pytest.raises(RuntimeError, match="已失效"):
+        recorder.record_raw_line(b'{"value":3}', received_at=RECEIVED_AT)
+    with pytest.raises(RuntimeError, match="产物未登记"):
+        recorder.close()
+
+
+@pytest.mark.plan("A-07-AC1")
+def test_open_rejects_sqlite_sequence_ahead_of_event_file(db, runtime_dir):
+    with EventRecorder(db, "run-1", runtime_dir=runtime_dir) as recorder:
+        recorder.record_raw_line(b'{"value":1}', received_at=RECEIVED_AT)
+    directory = runtime_dir / "runs" / "run-1"
+    events_path = directory / "events.jsonl"
+    original_bytes = events_path.read_bytes()
+    events_path.unlink()
+
+    with pytest.raises(AgentsCompareError) as info:
+        EventRecorder(db, "run-1", runtime_dir=runtime_dir)
+    assert info.value.code == "events_corrupt"
+    assert db.execute("SELECT event_count FROM event_conversion").fetchone()[0] == 1
+
+    regenerate_events(db, "run-1", runtime_dir=runtime_dir)
+    assert events_path.read_bytes() == original_bytes
+    with EventRecorder(db, "run-1", runtime_dir=runtime_dir) as recorder:
+        events = recorder.record_raw_line(b'{"value":2}', received_at=RECEIVED_AT)
+        assert [event["sequence"] for event in events] == [2]
+
+
+@pytest.mark.plan("A-07-AC1")
+def test_open_rejects_symlink_without_touching_target(db, runtime_dir, tmp_path):
+    directory = runtime_dir / "runs" / "run-1"
+    directory.mkdir(parents=True)
+    target = tmp_path / "outside.jsonl"
+    target.write_bytes(b"")
+    target.chmod(0o644)
+    (directory / "raw-events.jsonl").symlink_to(target)
+
+    with pytest.raises(AgentsCompareError) as info:
+        EventRecorder(db, "run-1", runtime_dir=runtime_dir)
+    assert info.value.code == "invalid_artifact_name"
+    assert target.read_bytes() == b""
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644
+
+
+@pytest.mark.plan("A-07-AC2")
+def test_regeneration_restores_file_before_locked_artifact_cleanup(
+    db, runtime_dir, tmp_path, monkeypatch
+):
+    with EventRecorder(db, "run-1", runtime_dir=runtime_dir) as recorder:
+        recorder.record_raw_line(b'{"value":1}', received_at=RECEIVED_AT)
+    events_path = runtime_dir / "runs" / "run-1" / "events.jsonl"
+    original_bytes = events_path.read_bytes()
+    original_rows = event_rows(db)
+    blocker = connect(tmp_path / "state.db")
+    db.execute("PRAGMA busy_timeout = 1")
+    original_register = event_store.register_artifact
+
+    def register_and_lock(*args, **kwargs):
+        record = original_register(*args, **kwargs)
+        blocker.execute("BEGIN IMMEDIATE")
+        return record
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(event_store, "register_artifact", register_and_lock)
+            with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+                regenerate_events(db, "run-1", runtime_dir=runtime_dir, replace=True)
+    finally:
+        blocker.rollback()
+        blocker.close()
+
+    assert events_path.read_bytes() == original_bytes
+    assert event_rows(db) == original_rows
+
+    regenerate_events(db, "run-1", runtime_dir=runtime_dir, replace=True)
+    assert events_path.read_bytes() == original_bytes
+    assert event_rows(db) == original_rows
+    assert db.execute(
+        "SELECT COUNT(*) FROM artifact WHERE run_id = 'run-1' "
+        "AND path = 'runs/run-1/events.jsonl'"
+    ).fetchone()[0] == 1
+
+
+@pytest.mark.plan("A-07-AC2")
+def test_regeneration_does_not_delete_file_created_by_concurrent_writer(
+    db, runtime_dir, monkeypatch
+):
+    with EventRecorder(db, "run-1", runtime_dir=runtime_dir) as recorder:
+        recorder.record_raw_line(b'{"value":1}', received_at=RECEIVED_AT)
+    events_path = runtime_dir / "runs" / "run-1" / "events.jsonl"
+    events_path.unlink()
+    original_artifacts = [
+        tuple(row) for row in db.execute("SELECT id, path, sha256 FROM artifact ORDER BY id")
+    ]
+    concurrent_data = b"created by concurrent writer\n"
+
+    def fail_concurrent_write(*_args, **_kwargs):
+        events_path.write_bytes(concurrent_data)
+        raise AgentsCompareError("artifact_exists", "concurrent writer created events.jsonl")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(event_store, "write_artifact", fail_concurrent_write)
+        with pytest.raises(AgentsCompareError) as info:
+            regenerate_events(db, "run-1", runtime_dir=runtime_dir)
+    assert info.value.code == "artifact_exists"
+    assert events_path.read_bytes() == concurrent_data
+    assert [
+        tuple(row) for row in db.execute("SELECT id, path, sha256 FROM artifact ORDER BY id")
+    ] == original_artifacts
