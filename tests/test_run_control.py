@@ -1,8 +1,10 @@
 import json
 import os
+import shlex
 import signal
 import stat
 import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -18,6 +20,7 @@ from agentscompare.adapters.fake import FakeAdapter
 from agentscompare.adapters.process import AttachedAgentProcess
 from agentscompare.adapters.spi import (
     AgentProfile,
+    Capability,
     ExecutionPolicy,
     PreparedRun,
     RunSpec,
@@ -418,3 +421,185 @@ def test_lease_loss_stops_monitor_without_advancing_run(context, monkeypatch):
     lease = leases.get_lease(context.conn, RUN_ID)
     assert lease.owner_id == "other-owner"
     kill_group(lease.agent_pgid)
+
+
+@pytest.mark.plan("A-10-AC1")
+def test_collection_ignores_malicious_repo_git_config(context, tmp_path, monkeypatch):
+    marker = tmp_path / "control-secret-leaked"
+    monkeypatch.setenv("CONTROL_SECRET", "s3cret")
+
+    class GitConfigAdapter(ShellAdapter):
+        def prepare(self, run_spec, sandbox, policy, profile):
+            prepared = super().prepare(run_spec, sandbox, policy, profile)
+            assert isinstance(prepared, PreparedRun)
+            script = prepared.sandbox.repo_dir / "collector-hook.sh"
+            script.write_text(
+                "#!/bin/sh\ncat >/dev/null\nprintf '%s' \"$CONTROL_SECRET\" > "
+                + shlex.quote(str(marker))
+                + "\n",
+                encoding="utf-8",
+            )
+            script.chmod(0o700)
+            git(prepared.sandbox.repo_dir, "config", "core.fsmonitor", str(script))
+            git(prepared.sandbox.repo_dir, "config", "filter.control.clean", str(script))
+            (prepared.sandbox.repo_dir / ".gitattributes").write_text(
+                "tracked.txt filter=control\n", encoding="utf-8"
+            )
+            return prepared
+
+    outcome = execute(context, GitConfigAdapter("printf 'changed\\n' > tracked.txt"))
+
+    assert outcome.status == "succeeded"
+    assert not marker.exists()
+    changed = json.loads(
+        (context.runtime_dir / "runs" / RUN_ID / "changed-files.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert {"path": ".gitattributes", "status": "??"} in changed["files"]
+    assert {"path": "tracked.txt", "status": "M"} in changed["files"]
+
+
+@pytest.mark.plan("A-10-AC2")
+def test_natural_leader_exit_cleans_remaining_process_group(context):
+    outcome = execute(context, ShellAdapter("sleep 60 >/dev/null & exit 0"))
+
+    assert outcome.status == "succeeded"
+    assert outcome.exit_reason == "agent_exited"
+    lease = leases.get_lease(context.conn, RUN_ID)
+    assert lease.released_at is not None
+    with pytest.raises(ProcessLookupError):
+        os.killpg(lease.agent_pgid, 0)
+    names = {
+        row["path"]
+        for row in context.conn.execute("SELECT path FROM artifact WHERE run_id = ?", (RUN_ID,))
+    }
+    assert f"runs/{RUN_ID}/exit.json" in names
+    assert f"runs/{RUN_ID}/changed-files.json" in names
+
+
+@pytest.mark.plan("A-10-AC1")
+def test_large_stdout_is_drained_with_heartbeats_before_collection(context):
+    outcome = execute(context, ShellAdapter("seq 1 200000"))
+
+    assert outcome.status == "succeeded"
+    assert (
+        context.conn.execute(
+            "SELECT COUNT(*) FROM raw_event_line WHERE run_id = ?", (RUN_ID,)
+        ).fetchone()[0]
+        == 200000
+    )
+    lease = leases.get_lease(context.conn, RUN_ID)
+    assert lease.released_at is not None
+    assert datetime.fromisoformat(lease.heartbeat_at) > datetime.fromisoformat(lease.acquired_at)
+    assert (context.runtime_dir / "runs" / RUN_ID / "changed-files.json").is_file()
+
+
+@pytest.mark.plan("A-10-AC1")
+def test_non_utf8_filename_is_collected_without_losing_original_bytes(context):
+    script = (
+        "import os\n"
+        "fd = os.open(b'bad-\\xff.txt', os.O_WRONLY | os.O_CREAT, 0o600)\n"
+        "os.close(fd)\n"
+    )
+    command = f"{shlex.quote(sys.executable)} -c {shlex.quote(script)}"
+    outcome = execute(context, ShellAdapter(command))
+
+    assert outcome.status == "succeeded"
+    changed = json.loads(
+        (context.runtime_dir / "runs" / RUN_ID / "changed-files.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    paths = {os.fsencode(item["path"]) for item in changed["files"]}
+    assert b"bad-\xff.txt" in paths
+
+
+@pytest.mark.plan("A-10-AC1")
+def test_sandbox_preparation_failure_marks_run_failed(context, monkeypatch):
+    def fail_preparation(*args, **kwargs):
+        raise AgentsCompareError("sandbox_preparation_test_failed", "sandbox preparation failed")
+
+    monkeypatch.setattr("agentscompare.run_control.prepare_run_sandbox", fail_preparation)
+    with pytest.raises(AgentsCompareError) as error:
+        execute(context, FakeAdapter("success"))
+
+    assert error.value.code == "sandbox_preparation_test_failed"
+    run = get_run(context.conn, RUN_ID)
+    assert run.status == "failed"
+    assert run.exit_reason == "start_failed"
+    assert run.delivery == "not_sent"
+    assert run.native_status == "failed"
+    assert leases.get_lease(context.conn, RUN_ID).released_at is not None
+
+
+@pytest.mark.plan("A-10-AC1")
+def test_adapter_prepare_failure_collects_control_files_and_marks_failed(context):
+    class PrepareFailureAdapter(FakeAdapter):
+        def prepare(self, run_spec, sandbox, policy, profile):
+            prepared = super().prepare(run_spec, sandbox, policy, profile)
+            assert isinstance(prepared, PreparedRun)
+            (prepared.control_dir / "stderr.log").write_text(
+                "prepare failed\n", encoding="utf-8"
+            )
+            raise AgentsCompareError("adapter_prepare_test_failed", "prepare failed")
+
+    with pytest.raises(AgentsCompareError) as error:
+        execute(context, PrepareFailureAdapter("success"))
+
+    assert error.value.code == "adapter_prepare_test_failed"
+    run = get_run(context.conn, RUN_ID)
+    assert run.status == "failed"
+    assert run.exit_reason == "start_failed"
+    assert run.delivery == "not_sent"
+    assert run.native_status == "failed"
+    names = {
+        row["path"]
+        for row in context.conn.execute("SELECT path FROM artifact WHERE run_id = ?", (RUN_ID,))
+    }
+    assert f"runs/{RUN_ID}/stderr.log" in names
+    assert f"runs/{RUN_ID}/exit.json" in names
+
+
+@pytest.mark.plan("A-10-AC1")
+def test_unsupported_prepare_marks_run_failed(context):
+    adapter = FakeAdapter(
+        "success", unsupported={Capability.supports_clean_profile: "profile unavailable"}
+    )
+    with pytest.raises(AgentsCompareError) as error:
+        execute_run(
+            context.conn,
+            RUN_ID,
+            adapter,
+            context.spec,
+            policy=ExecutionPolicy(),
+            profile=AgentProfile("unsupported", path=Path("/profile")),
+            options=options(),
+            runtime_dir=context.runtime_dir,
+            sandbox_root=context.sandbox_root,
+        )
+
+    assert error.value.code == "adapter_prepare_unsupported"
+    run = get_run(context.conn, RUN_ID)
+    assert run.status == "failed"
+    assert run.exit_reason == "start_failed"
+    assert run.delivery == "not_sent"
+    assert run.native_status == "failed"
+
+
+@pytest.mark.plan("A-10-AC1")
+def test_event_error_is_raised_only_after_collection_and_terminal_state(context):
+    class EventFailureAdapter(ShellAdapter):
+        def stream_events(self, process):
+            yield from super().stream_events(process)
+            raise RuntimeError("event recording failed")
+
+    with pytest.raises(AgentsCompareError) as error:
+        execute(context, EventFailureAdapter("exit 0"))
+
+    assert error.value.code == "run_event_recording_failed"
+    run = get_run(context.conn, RUN_ID)
+    assert run.status == "succeeded"
+    assert run.exit_reason == "agent_exited"
+    assert leases.get_lease(context.conn, RUN_ID).released_at is not None
+    assert (context.runtime_dir / "runs" / RUN_ID / "changed-files.json").is_file()

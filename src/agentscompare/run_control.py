@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
+import tempfile
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -32,7 +35,7 @@ from agentscompare.adapters.spi import (
 )
 from agentscompare.errors import AgentsCompareError
 from agentscompare.events import EventRecorder
-from agentscompare.sandbox import load_sandbox, prepare_run_sandbox, sandbox_env
+from agentscompare.sandbox import Sandbox, load_sandbox, prepare_run_sandbox, sandbox_env
 from agentscompare.store import connect
 
 _GIT_ENV_VARS = (
@@ -43,6 +46,7 @@ _GIT_ENV_VARS = (
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
 )
+_EVENT_IDLE_TIMEOUT = 10.0
 
 
 @dataclass(frozen=True)
@@ -142,28 +146,79 @@ def load_prepared(sandbox_path_or_control_dir: Path) -> PreparedRun:
         ) from exc
 
 
-def _git_changed_files(prepared: PreparedRun) -> dict[str, Any]:
-    env = os.environ.copy()
-    for name in _GIT_ENV_VARS:
-        env.pop(name, None)
-    env["GIT_OPTIONAL_LOCKS"] = "0"
-    try:
-        result = subprocess.run(
-            [
-                "git",
-                "-C",
-                str(prepared.sandbox.repo_dir),
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--untracked-files=all",
-            ],
-            capture_output=True,
-            check=False,
-            env=env,
+def _prepare_git_metadata(prepared: PreparedRun, directory: Path) -> Path:
+    source = prepared.sandbox.repo_dir / ".git"
+    if not source.is_dir():
+        raise AgentsCompareError(
+            "changed_files_failed", "沙箱仓库缺少独立 .git 目录", {"path": str(source)}
         )
-    except FileNotFoundError as exc:
-        raise AgentsCompareError("git_not_found", "找不到 git，无法回收变更文件清单") from exc
+    metadata = directory / "git-dir"
+    metadata.mkdir(mode=0o700)
+    try:
+        (metadata / "HEAD").write_bytes((source / "HEAD").read_bytes())
+        for name in ("index", "packed-refs"):
+            if (source / name).is_file():
+                shutil.copyfile(source / name, metadata / name)
+        (metadata / "objects").symlink_to(source / "objects", target_is_directory=True)
+        (metadata / "refs").symlink_to(source / "refs", target_is_directory=True)
+        (metadata / "config").write_text(
+            "[core]\n"
+            "\trepositoryformatversion = 0\n"
+            "\tfilemode = true\n"
+            "\tbare = false\n"
+            "\tfsmonitor = false\n"
+            "\thooksPath = /dev/null\n",
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        raise AgentsCompareError(
+            "changed_files_failed",
+            f"无法建立隔离的 Git 元数据：{exc}",
+            {"run_id": prepared.run_spec.run_id, "error": str(exc)},
+        ) from exc
+    return metadata
+
+
+def _git_changed_files(prepared: PreparedRun) -> dict[str, Any]:
+    env = dict(prepared.env)
+    for name in tuple(env):
+        if name in _GIT_ENV_VARS or name == "GIT_CONFIG_PARAMETERS" or name.startswith(
+            "GIT_CONFIG_"
+        ):
+            env.pop(name, None)
+    env.update(
+        {
+            "GIT_OPTIONAL_LOCKS": "0",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_SYSTEM": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_COUNT": "0",
+            "GIT_ATTR_NOSYSTEM": "1",
+        }
+    )
+    with tempfile.TemporaryDirectory(prefix="agentscompare-status-") as temporary:
+        metadata = _prepare_git_metadata(prepared, Path(temporary))
+        try:
+            result = subprocess.run(
+                [
+                    "git",
+                    f"--git-dir={metadata}",
+                    f"--work-tree={prepared.sandbox.repo_dir}",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    "--untracked-files=all",
+                ],
+                capture_output=True,
+                check=False,
+                env=env,
+            )
+        except FileNotFoundError as exc:
+            raise AgentsCompareError("git_not_found", "找不到 git，无法回收变更文件清单") from exc
     if result.returncode != 0:
         raise AgentsCompareError(
             "changed_files_failed",
@@ -225,6 +280,24 @@ def _store_artifact(
     return artifacts.write_artifact(conn, run_id, name, data, kind, runtime_dir=runtime_dir)
 
 
+def _collect_control_artifacts(
+    conn: sqlite3.Connection,
+    run_id: str,
+    control_dir: Path,
+    *,
+    runtime_dir: Path | None,
+) -> None:
+    for name, kind in (
+        ("stdout.log", "raw_log"),
+        ("stderr.log", "raw_log"),
+        ("process.json", "result"),
+        ("exit.json", "result"),
+    ):
+        source = control_dir / name
+        if source.is_file():
+            _store_artifact(conn, run_id, name, source.read_bytes(), kind, runtime_dir)
+
+
 def collect_run(
     conn: sqlite3.Connection,
     run_id: str,
@@ -234,16 +307,8 @@ def collect_run(
     runtime_dir: Path | None = None,
 ) -> CandidateResult:
     """回收控制日志和工作区清单；重复调用不会重复登记相同产物。"""
-    for name, kind in (
-        ("stdout.log", "raw_log"),
-        ("stderr.log", "raw_log"),
-        ("process.json", "result"),
-        ("exit.json", "result"),
-    ):
-        source = prepared.control_dir / name
-        if source.is_file():
-            _store_artifact(conn, run_id, name, source.read_bytes(), kind, runtime_dir)
-    changed = json.dumps(_git_changed_files(prepared), ensure_ascii=False, indent=2) + "\n"
+    _collect_control_artifacts(conn, run_id, prepared.control_dir, runtime_dir=runtime_dir)
+    changed = json.dumps(_git_changed_files(prepared), ensure_ascii=True, indent=2) + "\n"
     _store_artifact(
         conn,
         run_id,
@@ -269,6 +334,8 @@ class _EventStream:
         self._process = process
         self._runtime_dir = runtime_dir
         self._errors: list[BaseException] = []
+        self._condition = threading.Condition()
+        self._progress = 0
         database = conn.execute("PRAGMA database_list").fetchone()[2]
         if not database:
             raise AgentsCompareError("run_database_required", "Run 监督需要文件型 SQLite 数据库")
@@ -294,34 +361,71 @@ class _EventStream:
             ) as recorder:
                 for event in self._adapter.stream_events(self._process):
                     recorder.record_raw_line(event.data, received_at=event.received_at)
+                    with self._condition:
+                        self._progress += 1
+                        self._condition.notify_all()
         except BaseException as exc:
             self._errors.append(exc)
         finally:
+            with self._condition:
+                self._condition.notify_all()
             conn.close()
 
-    def close(self, *, stop: bool = False, suppress_errors: bool = False) -> None:
-        if self._closed:
-            return
+    def _stop_stdout(self) -> None:
+        stop_stdout = getattr(self._process, "stop_stdout", None)
+        if stop_stdout is not None:
+            stop_stdout()
 
+    def close(
+        self,
+        *,
+        stop: bool = False,
+        suppress_errors: bool = False,
+        heartbeat: Callable[[], None] | None = None,
+        heartbeat_interval: float = 2.0,
+        poll_interval: float = 0.1,
+    ) -> BaseException | None:
+        if self._closed:
+            return None
         if stop:
-            stop_stdout = getattr(self._process, "stop_stdout", None)
-            if stop_stdout is not None:
-                stop_stdout()
-        self._thread.join(timeout=10)
-        if self._thread.is_alive():
-            if suppress_errors:
-                return
-            raise AgentsCompareError(
+            self._stop_stdout()
+
+        last_progress = self._progress
+        last_progress_at = time.monotonic()
+        next_heartbeat = time.monotonic()
+        error: BaseException | None = None
+        while self._thread.is_alive():
+            now = time.monotonic()
+            if heartbeat is not None and now >= next_heartbeat:
+                heartbeat()
+                next_heartbeat = time.monotonic() + heartbeat_interval
+            with self._condition:
+                self._condition.wait(timeout=poll_interval)
+                progress = self._progress
+            now = time.monotonic()
+            if progress != last_progress:
+                last_progress = progress
+                last_progress_at = now
+            elif now - last_progress_at >= _EVENT_IDLE_TIMEOUT:
+                error = AgentsCompareError(
+                    "run_event_stream_stuck", "Agent 事件读取线程在进程结束后仍未退出"
+                )
+                self._stop_stdout()
+                self._thread.join(timeout=poll_interval)
+                break
+
+        self._closed = True
+        if self._thread.is_alive() and error is None:
+            error = AgentsCompareError(
                 "run_event_stream_stuck", "Agent 事件读取线程在进程结束后仍未退出"
             )
-        self._closed = True
-        if self._errors and not suppress_errors:
-            error = self._errors[0]
-            if isinstance(error, AgentsCompareError):
-                raise error
-            raise AgentsCompareError(
-                "run_event_recording_failed", f"记录 Agent 事件失败：{error}"
-            ) from error
+        if suppress_errors:
+            return None
+        if error is not None:
+            return error
+        if self._errors:
+            return self._errors[0]
+        return None
 
 
 def _require_owned_lease(
@@ -357,6 +461,16 @@ def _natural_terminal(prepared: PreparedRun, candidate: CandidateResult) -> tupl
     return "failed", "agent_lost"
 
 
+def _process_group_exists(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def monitor_run(
     conn: sqlite3.Connection,
     run_id: str,
@@ -374,17 +488,21 @@ def monitor_run(
     stream = _EventStream(conn, adapter, prepared, process_handle, runtime_dir)
     stream.start()
     next_heartbeat = time.monotonic()
+
+    def heartbeat() -> None:
+        nonlocal lease, next_heartbeat
+        lease = leases.heartbeat(
+            conn, run_id, owner_id=owner_id, ttl_seconds=options.lease_ttl
+        )
+        next_heartbeat = time.monotonic() + options.heartbeat_interval
+
     cancel: CancelResult | None = None
     target: str
     exit_reason: str
     try:
         while True:
-            now = time.monotonic()
-            if now >= next_heartbeat:
-                lease = leases.heartbeat(
-                    conn, run_id, owner_id=owner_id, ttl_seconds=options.lease_ttl
-                )
-                next_heartbeat = now + options.heartbeat_interval
+            if time.monotonic() >= next_heartbeat:
+                heartbeat()
             else:
                 lease = _require_owned_lease(conn, run_id, owner_id)
 
@@ -401,22 +519,84 @@ def monitor_run(
                 break
             if process_handle.poll() is not None:
                 process_handle.wait()
+                if _process_group_exists(process_handle.pgid):
+                    process_handle.terminate_group(
+                        "agent_group_remaining", grace_seconds=options.grace_seconds
+                    )
                 target, exit_reason = "", ""
                 break
             time.sleep(options.poll_interval)
 
         if runs.get_run(conn, run_id).status == "running":
             runs.transition_run(conn, run_id, "collecting")
-        stream.close()
+        event_error = stream.close(
+            heartbeat=heartbeat,
+            heartbeat_interval=options.heartbeat_interval,
+            poll_interval=options.poll_interval,
+        )
         candidate = collect_run(conn, run_id, adapter, prepared, runtime_dir=runtime_dir)
         if not target:
             target, exit_reason = _natural_terminal(prepared, candidate)
         _record_candidate(conn, run_id, candidate)
         runs.transition_run(conn, run_id, target, exit_reason=exit_reason)
+        if event_error is not None:
+            if isinstance(event_error, AgentsCompareError):
+                raise event_error
+            raise AgentsCompareError(
+                "run_event_recording_failed", f"记录 Agent 事件失败：{event_error}"
+            ) from event_error
         return RunOutcome(run_id, target, exit_reason, candidate, cancel)
     except BaseException:
         stream.close(stop=True, suppress_errors=True)
         raise
+
+
+def _write_preparation_exit(control_dir: Path, error: BaseException) -> None:
+    if _read_control_json(control_dir / "exit.json") is not None:
+        return
+    _write_control_json(
+        control_dir / "exit.json",
+        {
+            "exit_code": None,
+            "signal": None,
+            "ended_at": _timestamp(_utc_now()),
+            "cancelled": False,
+            "cancel_reason": None,
+            "start_failed": True,
+            "start_error": str(error),
+        },
+    )
+
+
+def _fail_preparing(
+    conn: sqlite3.Connection,
+    run_id: str,
+    adapter: AgentAdapter,
+    run_spec: RunSpec,
+    sandbox: Sandbox | None,
+    prepared: PreparedRun | None,
+    error: BaseException,
+    runtime_dir: Path | None,
+) -> None:
+    control_dir = prepared.control_dir if prepared is not None else None
+    if control_dir is None and sandbox is not None:
+        control_dir = sandbox.path / "adapter"
+    try:
+        if control_dir is not None:
+            control_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            control_dir.chmod(0o700)
+            _write_preparation_exit(control_dir, error)
+            if not (control_dir / "stderr.log").exists():
+                (control_dir / "stderr.log").write_bytes(b"")
+            (control_dir / "stderr.log").chmod(0o600)
+        if prepared is not None:
+            collect_run(conn, run_id, adapter, prepared, runtime_dir=runtime_dir)
+        elif control_dir is not None:
+            _collect_control_artifacts(conn, run_id, control_dir, runtime_dir=runtime_dir)
+    except BaseException as collection_error:
+        error.add_note(f"准备失败后的产物回收也发生错误：{collection_error}")
+    runs.record_agent_outcome(conn, run_id, delivery="not_sent", native_status="failed")
+    runs.transition_run(conn, run_id, "failed", exit_reason="start_failed")
 
 
 def execute_run(
@@ -449,15 +629,35 @@ def execute_run(
     leases.acquire_lease(conn, run_id, owner_id=owner_id, ttl_seconds=options.lease_ttl)
     try:
         runs.transition_run(conn, run_id, "preparing")
-        sandbox = prepare_run_sandbox(conn, run_id, root=sandbox_root)
-        prepared = adapter.prepare(run_spec, sandbox, policy, profile)
-        if isinstance(prepared, Unsupported):
-            raise AgentsCompareError(
-                "adapter_prepare_unsupported",
-                f"Adapter 不支持 Run 所需能力：{prepared.capability}",
-                {"capability": prepared.capability.value, "reason": prepared.reason},
+        sandbox: Sandbox | None = None
+        prepared: PreparedRun | None = None
+        try:
+            sandbox = prepare_run_sandbox(conn, run_id, root=sandbox_root)
+            prepared_result = adapter.prepare(run_spec, sandbox, policy, profile)
+            if isinstance(prepared_result, Unsupported):
+                raise AgentsCompareError(
+                    "adapter_prepare_unsupported",
+                    f"Adapter 不支持 Run 所需能力：{prepared_result.capability}",
+                    {
+                        "capability": prepared_result.capability.value,
+                        "reason": prepared_result.reason,
+                    },
+                )
+            prepared = prepared_result
+            _write_prepared(prepared)
+        except BaseException as exc:
+            _fail_preparing(
+                conn,
+                run_id,
+                adapter,
+                run_spec,
+                sandbox,
+                prepared,
+                exc,
+                runtime_dir,
             )
-        _write_prepared(prepared)
+            raise
+
         started_wall = _utc_now()
         deadline_at = (
             None
