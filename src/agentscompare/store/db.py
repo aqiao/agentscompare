@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -40,7 +40,9 @@ def connect(path: Path) -> sqlite3.Connection:
 
 
 @contextmanager
-def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+def transaction(
+    conn: sqlite3.Connection, *, before_rollback: Callable[[], None] | None = None
+) -> Iterator[sqlite3.Connection]:
     """开始一个立即获取写锁的事务：正常结束时提交，异常时回滚。"""
     conn.execute("BEGIN IMMEDIATE")
     try:
@@ -48,5 +50,9 @@ def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         conn.execute("COMMIT")
     except BaseException:
         if conn.in_transaction:
-            conn.execute("ROLLBACK")
+            try:
+                if before_rollback is not None:
+                    before_rollback()
+            finally:
+                conn.execute("ROLLBACK")
         raise

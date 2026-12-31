@@ -411,10 +411,51 @@ class EventRecorder:
         if raw_line is None and not envelopes:
             return
         events_data = b"".join(serialize_envelope(envelope) for envelope in envelopes)
-        raw_size = self._raw_offset
-        events_size = os.fstat(self._events_stream.fileno()).st_size
+        raw_size: int | None = None
+        events_size: int | None = None
+        raw_write_started = False
+        events_write_started = False
+        rollback_ran = False
+
+        def rollback_files() -> None:
+            nonlocal rollback_ran
+            rollback_ran = True
+            writes = (
+                (self._raw_stream, raw_size, raw_write_started),
+                (self._events_stream, events_size, events_write_started),
+            )
+            for stream, size, write_started in writes:
+                if not write_started:
+                    continue
+                try:
+                    os.ftruncate(stream.fileno(), size)
+                except BaseException:
+                    self._rollback_failed = True
+
         try:
-            with transaction(self.conn):
+            with transaction(self.conn, before_rollback=rollback_files):
+                raw_size = os.fstat(self._raw_stream.fileno()).st_size
+                events_size = os.fstat(self._events_stream.fileno()).st_size
+                if raw_line is not None and raw_size != self._raw_offset:
+                    raise AgentsCompareError(
+                        "raw_index_mismatch",
+                        "raw-events.jsonl 已被其他记录器修改，请重新打开 EventRecorder",
+                    )
+                indexed_row = self.conn.execute(
+                    "SELECT MAX(sequence) AS max_sequence FROM event WHERE run_id = ?",
+                    (self.run_id,),
+                ).fetchone()
+                indexed_sequence = indexed_row["max_sequence"] or 0
+                if indexed_sequence != self._last_sequence:
+                    raise AgentsCompareError(
+                        "event_conflict",
+                        "SQLite 中的事件 sequence 已变化，请重新打开 EventRecorder",
+                        {
+                            "expected": self._last_sequence,
+                            "actual": indexed_sequence,
+                        },
+                    )
+
                 if raw_line is not None:
                     self.conn.execute(
                         """
@@ -426,25 +467,21 @@ class EventRecorder:
                             self.run_id,
                             raw_line.line_no,
                             raw_line.received_at,
-                            self._raw_offset,
+                            raw_size,
                             len(raw_line.data),
                             hashlib.sha256(raw_line.data).hexdigest(),
                         ),
                     )
+                    raw_write_started = True
                     _write_all(self._raw_stream, raw_line.data + b"\n")
                 if events_data:
+                    events_write_started = True
                     _write_all(self._events_stream, events_data)
                 for envelope in envelopes:
                     _insert_event(self.conn, envelope)
         except BaseException:
-            for stream, size in (
-                (self._raw_stream, raw_size),
-                (self._events_stream, events_size),
-            ):
-                try:
-                    os.ftruncate(stream.fileno(), size)
-                except BaseException:
-                    self._rollback_failed = True
+            if not rollback_ran:
+                rollback_files()
             raise
 
         if raw_line is not None:

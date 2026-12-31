@@ -391,6 +391,94 @@ def test_append_database_failure_rolls_back_file_and_retry_is_idempotent(
 
 
 @pytest.mark.plan("A-07-AC1")
+@pytest.mark.parametrize("failure", ["record", "append", "begin"])
+def test_stale_recorder_failure_preserves_committed_files(
+    db, runtime_dir, tmp_path, failure
+):
+    current = EventRecorder(db, "run-1", runtime_dir=runtime_dir)
+    stale = EventRecorder(db, "run-1", runtime_dir=runtime_dir)
+    first_events = current.record_raw_line(b'{"value":1}', received_at=RECEIVED_AT)
+    directory = runtime_dir / "runs" / "run-1"
+    raw_path = directory / "raw-events.jsonl"
+    events_path = directory / "events.jsonl"
+    original_raw = raw_path.read_bytes()
+    original_events = events_path.read_bytes()
+    original_rows = event_rows(db)
+    blocker = None
+    if failure == "begin":
+        blocker = connect(tmp_path / "state.db")
+        db.execute("PRAGMA busy_timeout = 1")
+        blocker.execute("BEGIN IMMEDIATE")
+
+    try:
+        if failure == "append":
+            with pytest.raises(AgentsCompareError) as info:
+                stale.append_events(first_events)
+            assert info.value.code == "event_conflict"
+        elif failure == "record":
+            with pytest.raises(AgentsCompareError) as info:
+                stale.record_raw_line(b'{"value":2}', received_at=RECEIVED_AT)
+            assert info.value.code == "raw_index_mismatch"
+        else:
+            with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+                stale.record_raw_line(b'{"value":2}', received_at=RECEIVED_AT)
+    finally:
+        if blocker is not None:
+            blocker.rollback()
+            blocker.close()
+
+    assert raw_path.read_bytes() == original_raw
+    assert events_path.read_bytes() == original_events
+    assert event_rows(db) == original_rows
+    assert db.execute("SELECT COUNT(*) FROM raw_event_line").fetchone()[0] == 1
+    stale.close()
+    current.close()
+
+
+@pytest.mark.plan("A-07-AC1")
+def test_commit_failure_restores_files_before_sqlite_rollback(db, runtime_dir):
+    with EventRecorder(db, "run-1", runtime_dir=runtime_dir) as recorder:
+        recorder.record_raw_line(b'{"value":1}', received_at=RECEIVED_AT)
+    directory = runtime_dir / "runs" / "run-1"
+    raw_path = directory / "raw-events.jsonl"
+    events_path = directory / "events.jsonl"
+    original_raw = raw_path.read_bytes()
+    original_events = events_path.read_bytes()
+    original_rows = event_rows(db)
+
+    class CommitFailsOnce:
+        fail_commit = False
+
+        def execute(self, sql, *args, **kwargs):
+            if sql == "COMMIT" and self.fail_commit:
+                self.fail_commit = False
+                raise sqlite3.OperationalError("forced commit failure")
+            if sql == "ROLLBACK":
+                assert raw_path.read_bytes() == original_raw
+                assert events_path.read_bytes() == original_events
+            return db.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(db, name)
+
+    recorder = EventRecorder(CommitFailsOnce(), "run-1", runtime_dir=runtime_dir)
+    recorder.conn.fail_commit = True
+    with pytest.raises(sqlite3.OperationalError, match="forced commit failure"):
+        recorder.record_raw_line(b'{"value":2}', received_at=RECEIVED_AT)
+
+    assert raw_path.read_bytes() == original_raw
+    assert events_path.read_bytes() == original_events
+    assert event_rows(db) == original_rows
+    assert db.execute("SELECT COUNT(*) FROM raw_event_line").fetchone()[0] == 1
+
+    second = recorder.record_raw_line(b'{"value":2}', received_at=RECEIVED_AT)
+    assert [event["sequence"] for event in second] == [2]
+    recorder.close()
+    assert raw_path.read_bytes() == original_raw + b'{"value":2}\n'
+    assert [row["sequence"] for row in event_rows(db)] == [1, 2]
+
+
+@pytest.mark.plan("A-07-AC1")
 def test_close_can_retry_and_keeps_one_artifact_per_path(db, runtime_dir, tmp_path):
     recorder = EventRecorder(db, "run-1", runtime_dir=runtime_dir)
     recorder.record_raw_line(b'{"value":1}', received_at=RECEIVED_AT)
