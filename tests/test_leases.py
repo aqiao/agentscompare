@@ -1,6 +1,8 @@
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from threading import Barrier
 
 import pytest
 
@@ -135,6 +137,44 @@ def test_live_lease_rejects_competing_owner(db):
         "expires_at": renewed.expires_at,
     }
     assert get_lease(db, "run-1").owner_id == "owner-a"
+
+
+def test_live_lease_rejects_same_owner_until_released(db):
+    acquire_lease(db, "run-1", owner_id="owner-a")
+
+    with pytest.raises(AgentsCompareError) as info:
+        acquire_lease(db, "run-1", owner_id="owner-a")
+
+    assert info.value.code == "run_lease_held"
+    release_lease(db, "run-1", owner_id="owner-a")
+    reacquired = acquire_lease(db, "run-1", owner_id="owner-a")
+    assert reacquired.owner_id == "owner-a"
+    assert reacquired.released_at is None
+
+
+def test_competing_owners_on_separate_connections_have_one_winner(db, db_path):
+    barrier = Barrier(2)
+
+    def compete(owner_id):
+        conn = connect(db_path)
+        try:
+            barrier.wait(timeout=10)
+            try:
+                acquire_lease(conn, "run-1", owner_id=owner_id)
+            except AgentsCompareError as exc:
+                return owner_id, exc.code
+            return owner_id, "acquired"
+        finally:
+            conn.close()
+
+    owners = ("owner-a", "owner-b")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(compete, owner_id) for owner_id in owners]
+        outcomes = [future.result(timeout=10) for future in futures]
+
+    assert sorted(status for _, status in outcomes) == ["acquired", "run_lease_held"]
+    winner = next(owner_id for owner_id, status in outcomes if status == "acquired")
+    assert get_lease(db, "run-1").owner_id == winner
 
 
 def test_expired_lease_can_be_taken_over_and_old_owner_loses_heartbeat(db):

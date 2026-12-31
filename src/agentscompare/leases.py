@@ -89,13 +89,13 @@ def acquire_lease(
     owner_id: str,
     ttl_seconds: float = 30.0,
 ) -> LeaseRecord:
-    now = datetime.now(UTC)
-    now_text = _timestamp(now)
-    expires_at = _timestamp(now + timedelta(seconds=ttl_seconds))
     owner_pid = os.getpid()
     owner_host = socket.gethostname()
 
     with transaction(conn):
+        now = datetime.now(UTC)
+        now_text = _timestamp(now)
+        expires_at = _timestamp(now + timedelta(seconds=ttl_seconds))
         current = get_lease(conn, run_id)
         if current is None:
             if conn.execute("SELECT 1 FROM run WHERE id = ?", (run_id,)).fetchone() is None:
@@ -118,7 +118,7 @@ def acquire_lease(
                     acquired_at = ?, heartbeat_at = ?, expires_at = ?, released_at = NULL
                 WHERE run_id = ?
                   AND (
-                      owner_id = ? OR released_at IS NOT NULL OR expires_at < ?
+                      released_at IS NOT NULL OR expires_at < ?
                       OR (owner_host = ? AND owner_pid = ? AND ? = 1)
                   )
                 """,
@@ -130,7 +130,6 @@ def acquire_lease(
                     now_text,
                     expires_at,
                     run_id,
-                    owner_id,
                     now_text,
                     current.owner_host,
                     current.owner_pid,
@@ -153,8 +152,8 @@ def heartbeat(
     owner_id: str,
     ttl_seconds: float = 30.0,
 ) -> LeaseRecord:
-    now = datetime.now(UTC)
     with transaction(conn):
+        now = datetime.now(UTC)
         cursor = conn.execute(
             """
             UPDATE run_lease
