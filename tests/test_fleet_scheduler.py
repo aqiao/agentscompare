@@ -209,6 +209,12 @@ def test_verify_review_uses_approval_token_for_hidden_reviewer(monkeypatch, tmp_
     assert calls[0][1]["env"]["GH_TOKEN"] == "ghp_test_token"
 
 
+def test_plan_metadata_extracts_item_and_acceptance_ids():
+    body = "**Plan-Item**: A-02\n- A-02-AC1 测试\n- A-02-AC2、A-02-AC1"
+
+    assert fleet.plan_metadata(body) == ("A-02", ["A-02-AC1", "A-02-AC2"])
+
+
 def test_execute_issue_completes_persisted_dag(monkeypatch, tmp_path):
     store = fleet.Store(tmp_path / "state.db")
     store.upsert_issue(12, "登录", "实现登录")
