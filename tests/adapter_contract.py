@@ -1,6 +1,7 @@
 import os
 import subprocess
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterator
 from dataclasses import fields, replace
 from datetime import datetime
 from pathlib import Path
@@ -202,6 +203,7 @@ class AdapterContract:
             profile or AgentProfile("contract-clean"),
         )
         assert isinstance(prepared, PreparedRun)
+        assert find_quality_fields(prepared) == []
         return prepared
 
     def assert_unsupported(self, result: Any, declared: Unsupported) -> None:
@@ -252,6 +254,52 @@ class AdapterContract:
                 continue
             self.assert_unsupported(result, declared)
 
+    def check_supported_operations(self, adapter: AgentAdapter, prepared: PreparedRun) -> None:
+        capabilities = adapter.capabilities()
+        if capabilities.is_supported(Capability.supports_usage_report):
+            usage = adapter.collect_usage(prepared)
+            assert isinstance(usage, UsageRecords)
+            assert_no_quality_fields(usage)
+            for record in usage.records:
+                assert isinstance(record, UsageRecord)
+                assert record.channel in capabilities.usage_channels
+                assert record.unit in capabilities.usage_units
+                assert_no_quality_fields(record)
+        if capabilities.is_supported(Capability.supports_cost_report):
+            cost = adapter.collect_cost(prepared)
+            assert isinstance(cost, AgentCostReport)
+            assert_no_quality_fields(cost)
+        if capabilities.is_supported(Capability.supports_account_snapshot):
+            snapshot = adapter.account_snapshot()
+            assert isinstance(snapshot, AccountSnapshot)
+            assert_no_quality_fields(snapshot)
+
+    def iter_events(
+        self, adapter: AgentAdapter, process: AgentProcess, timeout: float = 5.0
+    ) -> Iterator[RawEvent]:
+        timed_out = threading.Event()
+        watchdog_errors: list[Exception] = []
+
+        def stop_process_group() -> None:
+            timed_out.set()
+            try:
+                process.terminate_group("契约测试事件读取超时", grace_seconds=0.1)
+            except Exception as exc:
+                watchdog_errors.append(exc)
+
+        watchdog = threading.Timer(timeout, stop_process_group)
+        watchdog.daemon = True
+        watchdog.start()
+        try:
+            for event in adapter.stream_events(process):
+                assert not timed_out.is_set(), "Adapter 事件读取超时"
+                assert isinstance(event, RawEvent)
+                yield event
+        finally:
+            watchdog.cancel()
+        assert not watchdog_errors, watchdog_errors
+        assert not timed_out.is_set(), "Adapter 事件读取超时"
+
     def cleanup_process(self, adapter: AgentAdapter, process: AgentProcess) -> None:
         if process.poll() is None:
             adapter.cancel(process, "契约测试清理")
@@ -293,6 +341,8 @@ class AdapterContract:
             raise AssertionError("prepare 不得启动进程")
 
         with monkeypatch.context() as patch:
+            for name in GIT_ENV_VARS:
+                patch.setenv(name, f"contract-sentinel-{name}")
             patch.setattr(subprocess, "Popen", fail_popen)
             prepared = self.prepare(adapter, sandbox)
 
@@ -319,7 +369,7 @@ class AdapterContract:
         try:
             events = []
             with EventRecorder(db, RUN_ID, runtime_dir=tmp_path / "event-runtime") as recorder:
-                for event in adapter.stream_events(process):
+                for event in self.iter_events(adapter, process):
                     assert isinstance(event, RawEvent)
                     assert_no_quality_fields(event)
                     recorder.record_raw_line(event.data, received_at=event.received_at)
@@ -343,6 +393,7 @@ class AdapterContract:
             for path, original in before.items():
                 assert read_file(sandbox.repo_dir / path) != original
             assert_no_quality_fields(result)
+            self.check_supported_operations(adapter, prepared)
         finally:
             self.cleanup_process(adapter, process)
 
@@ -352,7 +403,7 @@ class AdapterContract:
         prepared = self.prepare(adapter, sandbox)
         process = adapter.start(prepared)
         try:
-            for event in adapter.stream_events(process):
+            for event in self.iter_events(adapter, process):
                 assert_no_quality_fields(event)
             exit_code = process.wait(timeout=5)
 
@@ -374,7 +425,7 @@ class AdapterContract:
         process = adapter.start(prepared)
         try:
             first_event = None
-            for event in adapter.stream_events(process):
+            for event in self.iter_events(adapter, process):
                 first_event = event
                 break
             assert isinstance(first_event, RawEvent)
@@ -417,7 +468,7 @@ class AdapterContract:
         prepared = self.prepare(adapter, sandbox)
         process = adapter.start(prepared)
         try:
-            for event in adapter.stream_events(process):
+            for event in self.iter_events(adapter, process):
                 assert_no_quality_fields(event)
             assert process.wait(timeout=5) == 0
             (prepared.control_dir / "exit.json").unlink()
@@ -432,9 +483,7 @@ class AdapterContract:
 
     @pytest.mark.plan("A-09-AC1")
     @pytest.mark.plan("A-09-AC3")
-    def test_output_fields_are_frozen_and_serialization_has_no_quality_judgment(
-        self, make_adapter, sandbox, tmp_path
-    ):
+    def test_output_fields_are_frozen_and_serialization_has_no_quality_judgment(self, tmp_path):
         for output_type, expected in EXPECTED_OUTPUT_FIELDS.items():
             assert {field.name for field in fields(output_type)} == expected
 
@@ -461,13 +510,3 @@ class AdapterContract:
         )
         for sample in samples:
             assert_no_quality_fields(sample)
-
-        adapter = make_adapter("success_with_edit")
-        capabilities = adapter.capabilities()
-        if capabilities.is_supported(Capability.supports_usage_report):
-            prepared = self.prepare(adapter, sandbox)
-            usage_result = adapter.collect_usage(prepared)
-            assert isinstance(usage_result, UsageRecords)
-            assert_no_quality_fields(usage_result)
-            for record in usage_result.records:
-                assert_no_quality_fields(record)

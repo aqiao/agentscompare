@@ -1,7 +1,7 @@
 import pytest
 from adapter_contract import AdapterContract
 
-from agentscompare.adapters.fake import FakeAdapter
+from agentscompare.adapters.fake import SCENARIOS, FakeAdapter
 from agentscompare.adapters.spi import Capability, Unsupported
 
 
@@ -33,6 +33,36 @@ class TestFakeAdapterContract(AdapterContract):
 
         assert isinstance(declared, Unsupported)
         self.assert_unsupported(adapter.collect_cost(prepared), declared)
+
+    @pytest.mark.plan("A-09-AC1")
+    @pytest.mark.plan("A-09-AC3")
+    def test_supported_usage_and_cost_return_real_records(self, sandbox):
+        scenario = {
+            **SCENARIOS["success"],
+            "usage": [
+                {
+                    "channel": "stream",
+                    "unit": "token",
+                    "kind": "input_tokens",
+                    "quantity": 7,
+                    "model": "fake-model",
+                    "source_ref": "stream:1",
+                    "parser_version": "fake-1",
+                }
+            ],
+        }
+        adapter = FakeAdapter(
+            scenario,
+            cost={"amount": "1.25", "currency": "USD", "source": "contract"},
+        )
+        prepared = self.prepare(adapter, sandbox)
+        process = adapter.start(prepared)
+        try:
+            assert list(self.iter_events(adapter, process))
+            assert process.wait(timeout=5) == 0
+            self.check_supported_operations(adapter, prepared)
+        finally:
+            self.cleanup_process(adapter, process)
 
     @pytest.mark.plan("A-09-AC1")
     @pytest.mark.plan("A-09-AC2")
