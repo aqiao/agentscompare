@@ -261,11 +261,23 @@ def _valid_process_metadata(
     )
 
 
-def _process_start_matches(process_data: dict[str, Any]) -> bool:
+def _process_exists(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _process_start_mismatch(process_data: dict[str, Any]) -> bool:
     identity = _process_identity(process_data)
     if identity is None:
-        return False
+        return True
     pid, _pgid, started_at = identity
+    if not _process_exists(pid):
+        return False
     env = dict(os.environ)
     env["LC_ALL"] = "C"
     try:
@@ -278,9 +290,9 @@ def _process_start_matches(process_data: dict[str, Any]) -> bool:
             timeout=5,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return False
+        return True
     if result.returncode != 0:
-        return False
+        return _process_exists(pid)
     try:
         actual = datetime.strptime(
             " ".join(result.stdout.split()), "%a %b %d %H:%M:%S %Y"
@@ -291,12 +303,12 @@ def _process_start_matches(process_data: dict[str, Any]) -> bool:
         else:
             expected = expected.astimezone(UTC)
     except ValueError:
-        return False
+        return True
     startup_ms = process_data.get("startup_ms", 0)
     if not isinstance(startup_ms, int) or isinstance(startup_ms, bool) or startup_ms < 0:
         startup_ms = 0
     elapsed = (actual - expected).total_seconds()
-    return abs(elapsed) <= max(5.0, startup_ms / 1000 + 5.0)
+    return abs(elapsed) > max(5.0, startup_ms / 1000 + 5.0)
 
 
 def _stdout_offset(conn: sqlite3.Connection, run_id: str) -> int:
@@ -347,19 +359,22 @@ def _recover_untracked_preparation(
         return _mark_control_lost(conn, run, owner_id=owner_id, options=options)
     _pid, pgid, _started_at = identity
     if not _process_group_exists(pgid):
-        return _recover_lost_agent(
+        adapter = adapter_factory(run.agent_type)
+        return _collect_and_finish(
             conn,
             run,
-            lease,
-            adapter_factory,
+            adapter,
+            prepared,
             owner_id=owner_id,
             options=options,
             runtime_dir=runtime_dir,
+            action="marked_failed",
+            forced_terminal=("failed", "control_lost"),
         )
     reason = (
-        "agent_process_untracked"
-        if _process_start_matches(process_data)
-        else "process_start_mismatch"
+        "process_start_mismatch"
+        if _process_start_mismatch(process_data)
+        else "agent_process_untracked"
     )
     return _needs_attention(conn, run, owner_id=owner_id, reason=reason)
 
@@ -398,7 +413,7 @@ def _resume_agent(
         return _needs_attention(
             conn, run, owner_id=owner_id, reason="process_metadata_mismatch"
         )
-    if not _process_start_matches(process_data):
+    if _process_start_mismatch(process_data):
         return _needs_attention(conn, run, owner_id=owner_id, reason="process_start_mismatch")
     prepared = _load_prepared(run, lease)
     if prepared is None:
@@ -533,9 +548,8 @@ def _recovery_error_decision(
             action = "marked_failed"
         else:
             action = "resumed"
-        return RecoveryDecision(
-            run.id, run.status, action, current.exit_reason or _error_code(error)
-        )
+        reason = f"{current.exit_reason or 'terminal'};recovery_error={_error_code(error)}"
+        return RecoveryDecision(run.id, run.status, action, reason)
     return RecoveryDecision(run.id, run.status, "needs_attention", _error_code(error))
 
 
@@ -582,52 +596,52 @@ def recover_runs(
         tuple(sorted(run_state.TERMINAL_STATUSES)),
     ).fetchall()
     decisions: list[RecoveryDecision | None] = []
-    pending: list[tuple[int, RunRecord]] = []
-    for row in active_runs:
-        run = runs.get_run(conn, row["id"])
-        try:
-            decision = _recover_run(
-                conn,
+    database = conn.execute("PRAGMA database_list").fetchone()[2] if monitor else None
+    executor = (
+        ThreadPoolExecutor(max_workers=len(active_runs))
+        if monitor and database and active_runs
+        else None
+    )
+    futures = {}
+    try:
+        for row in active_runs:
+            run = runs.get_run(conn, row["id"])
+            try:
+                decision = _recover_run(
+                    conn,
+                    run,
+                    factory,
+                    owner_id=owner_id,
+                    options=control_options,
+                    runtime_dir=runtime_dir,
+                    monitor=False,
+                )
+            except Exception as exc:
+                decision = _recovery_error_decision(conn, run, exc)
+            decisions.append(decision)
+            if not monitor or decision is None or decision.action != "resumed":
+                continue
+            index = len(decisions) - 1
+            if executor is None:
+                _release(conn, run.id, owner_id)
+                decisions[index] = RecoveryDecision(
+                    run.id, run.status, "needs_attention", "run_database_required"
+                )
+                continue
+            futures[index] = executor.submit(
+                _monitor_recovered_run,
+                Path(database),
                 run,
                 factory,
                 owner_id=owner_id,
                 options=control_options,
                 runtime_dir=runtime_dir,
-                monitor=False,
             )
-        except Exception as exc:
-            decision = _recovery_error_decision(conn, run, exc)
-        decisions.append(decision)
-        if decision is not None and decision.action == "resumed":
-            pending.append((len(decisions) - 1, run))
-
-    if monitor and pending:
-        database = conn.execute("PRAGMA database_list").fetchone()[2]
-        if not database:
-            for index, run in pending:
-                _release(conn, run.id, owner_id)
-                decisions[index] = RecoveryDecision(
-                    run.id, run.status, "needs_attention", "run_database_required"
-                )
-        else:
-            with ThreadPoolExecutor(max_workers=len(pending)) as executor:
-                futures = [
-                    (
-                        index,
-                        executor.submit(
-                            _monitor_recovered_run,
-                            Path(database),
-                            run,
-                            factory,
-                            owner_id=owner_id,
-                            options=control_options,
-                            runtime_dir=runtime_dir,
-                        ),
-                    )
-                    for index, run in pending
-                ]
-                for index, future in futures:
-                    decisions[index] = future.result()
+    finally:
+        if executor is not None:
+            executor.shutdown(wait=True)
+    for index, future in futures.items():
+        decisions[index] = future.result()
     return [decision for decision in decisions if decision is not None]
 
 

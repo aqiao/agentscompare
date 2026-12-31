@@ -6,13 +6,14 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from agentscompare import leases, run_control
+from agentscompare import leases, recovery, run_control
 from agentscompare.adapters.fake import FakeAdapter
 from agentscompare.adapters.spi import AgentProfile, ExecutionPolicy, PreparedRun, RunSpec
 from agentscompare.recovery import recover_runs
@@ -366,6 +367,55 @@ def test_recovery_resumes_existing_group_without_duplicate_writer(
 
 
 @pytest.mark.plan("A-10-AC3")
+def test_recovery_resumes_group_after_group_leader_exits(context, counting_factory):
+    leader_source = (
+        "import subprocess, sys; "
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])"
+    )
+    _adapter, prepared, process = prepare_process(
+        context,
+        "timeout",
+        deadline_seconds=-1,
+        argv=(sys.executable, "-c", leader_source),
+    )
+    pgid = process.pgid
+    original_pid = process.pid
+    try:
+        assert process.wait(timeout=5) == 0
+        with pytest.raises(ProcessLookupError):
+            os.kill(original_pid, 0)
+        os.killpg(pgid, 0)
+        leases.release_lease(context.conn, RUN_ID, owner_id="crashed-controller")
+
+        decisions = recover_runs(
+            context.conn,
+            owner_id="recovery-controller",
+            adapter_factory=counting_factory.factory,
+            options=options(),
+            runtime_dir=context.runtime_dir,
+        )
+
+        assert [(item.previous_status, item.action) for item in decisions] == [
+            ("running", "resumed")
+        ]
+        run = get_run(context.conn, RUN_ID)
+        assert run.status == "timed_out"
+        assert run.exit_reason == "timeout"
+        process_data = json.loads(
+            (prepared.control_dir / "process.json").read_text(encoding="utf-8")
+        )
+        assert process_data["pid"] == original_pid
+        assert process_data["pgid"] == pgid
+        assert counting_factory.adapters[0].start_calls == 0
+        with pytest.raises(ProcessLookupError):
+            os.killpg(pgid, 0)
+    finally:
+        kill_group(pgid)
+        if process.poll() is None:
+            process.wait(timeout=5)
+
+
+@pytest.mark.plan("A-10-AC3")
 def test_recovery_marks_lost_agent_failed_and_collects(context, counting_factory):
     controller = launch_controller(context)
     lease = None
@@ -463,7 +513,13 @@ def test_recovery_marks_run_without_agent_control_lost(context, status):
 
 
 def prepare_process(
-    context, scenario, *, run_id=RUN_ID, track_process=True, deadline_seconds=30
+    context,
+    scenario,
+    *,
+    run_id=RUN_ID,
+    track_process=True,
+    deadline_seconds=30,
+    argv=None,
 ):
     transition_run(context.conn, run_id, "preparing")
     sandbox = prepare_run_sandbox(context.conn, run_id, root=context.sandbox_root)
@@ -475,6 +531,8 @@ def prepare_process(
         AgentProfile("clean"),
     )
     assert isinstance(prepared, PreparedRun)
+    if argv is not None:
+        prepared = replace(prepared, argv=argv)
     run_control._write_prepared(prepared)
     process = adapter.start(prepared)
     lease = leases.acquire_lease(context.conn, run_id, owner_id="crashed-controller")
@@ -582,7 +640,7 @@ def test_recovery_collection_failure_finishes_run_and_continues(context):
         by_run = {item.run_id: item for item in decisions}
         assert (by_run[RUN_ID].action, by_run[RUN_ID].reason) == (
             "collected",
-            "agent_exited",
+            "agent_exited;recovery_error=changed_files_failed",
         )
         assert (by_run[SECOND_RUN_ID].action, by_run[SECOND_RUN_ID].reason) == (
             "marked_failed",
@@ -627,6 +685,79 @@ def test_recovery_rereads_terminal_run_after_acquiring_lease(context, monkeypatc
     assert run.status == "failed"
     assert run.exit_reason == "control_lost"
     assert leases.get_lease(context.conn, RUN_ID).released_at is not None
+
+
+@pytest.mark.plan("A-10-AC3")
+def test_recovery_heartbeats_during_remaining_scan(
+    context, counting_factory, monkeypatch
+):
+    insert_sibling_run(context)
+    _adapter, _prepared, process = prepare_process(context, "timeout")
+    leases.release_lease(context.conn, RUN_ID, owner_id="crashed-controller")
+    initial_heartbeat = leases.get_lease(context.conn, RUN_ID).heartbeat_at
+    second_scan_started = threading.Event()
+    finish_second_scan = threading.Event()
+    original_recover = recovery._recover_run
+
+    def pause_second_scan(conn, run, *args, **kwargs):
+        if run.id == SECOND_RUN_ID:
+            second_scan_started.set()
+            if not finish_second_scan.wait(timeout=5):
+                raise AssertionError("测试未及时继续第二个 Run 的恢复")
+        return original_recover(conn, run, *args, **kwargs)
+
+    monkeypatch.setattr(recovery, "_recover_run", pause_second_scan)
+    decisions = []
+    errors = []
+
+    def recover_in_thread():
+        worker_conn = connect(context.db_path)
+        try:
+            decisions.extend(
+                recover_runs(
+                    worker_conn,
+                    owner_id="recovery-controller",
+                    adapter_factory=counting_factory.factory,
+                    options=options(lease_ttl=0.1),
+                    runtime_dir=context.runtime_dir,
+                )
+            )
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            worker_conn.close()
+
+    thread = threading.Thread(target=recover_in_thread)
+    try:
+        thread.start()
+        assert second_scan_started.wait(timeout=5)
+        time.sleep(0.2)
+        recovered_lease = leases.get_lease(context.conn, RUN_ID)
+        assert recovered_lease.owner_id == "recovery-controller"
+        assert recovered_lease.released_at is None
+        assert recovered_lease.heartbeat_at > initial_heartbeat
+        assert get_run(context.conn, RUN_ID).status == "running"
+
+        leases.request_cancel(context.conn, RUN_ID, "finish heartbeat scan test")
+        finish_second_scan.set()
+        while thread.is_alive():
+            process.poll()
+            thread.join(timeout=0.01)
+        assert errors == []
+        assert {item.run_id: item.action for item in decisions} == {
+            RUN_ID: "resumed",
+            SECOND_RUN_ID: "marked_failed",
+        }
+        assert get_run(context.conn, RUN_ID).status == "cancelled"
+    finally:
+        finish_second_scan.set()
+        if thread.is_alive() and get_run(context.conn, RUN_ID).status == "running":
+            leases.request_cancel(context.conn, RUN_ID, "clean up heartbeat scan test")
+        while thread.is_alive():
+            process.poll()
+            thread.join(timeout=0.01)
+        kill_group(process.pgid)
+        process.wait(timeout=5)
 
 
 @pytest.mark.plan("A-10-AC3")
@@ -748,11 +879,12 @@ def test_recovery_collects_dead_untracked_preparing_process(context, counting_fa
         )
 
         assert [(item.action, item.reason) for item in decisions] == [
-            ("marked_failed", "agent_lost")
+            ("marked_failed", "control_lost")
         ]
         run = get_run(context.conn, RUN_ID)
         assert run.status == "failed"
-        assert run.exit_reason == "agent_lost"
+        assert run.exit_reason == "control_lost"
+        assert run.started_at is None
         assert {
             f"runs/{RUN_ID}/stdout.log",
             f"runs/{RUN_ID}/stderr.log",
