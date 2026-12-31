@@ -80,11 +80,19 @@ def add_project(ctx: typer.Context, path: Path) -> None:
             typer.echo(f"{key}: {value}")
 
 
-def _fail(json_mode: bool, code: str, message: str, exit_code: int) -> NoReturn:
+def _fail(
+    json_mode: bool,
+    code: str,
+    message: str,
+    exit_code: int,
+    details: dict | None = None,
+) -> NoReturn:
     if json_mode:
-        emit_error(code, message)
+        emit_error(code, message, details)
     else:
         print(f"错误 [{code}]: {message}", file=sys.stderr)
+        for issue in (details or {}).get("issues", []):
+            print(f"  - {issue['path']}: {issue['message']}", file=sys.stderr)
     sys.exit(exit_code)
 
 
@@ -105,7 +113,7 @@ def main() -> None:
         # standalone_mode=False 让业务错误和 Exit 返回到这里统一处理，而不是由 click 直接退出。
         code = command.main(args=argv, prog_name="agentscompare", standalone_mode=False)
     except AgentsCompareError as exc:
-        _fail(json_mode, exc.code, exc.message, 1)
+        _fail(json_mode, exc.code, exc.message, 1, exc.details)
     except typer.Abort:
         _fail(json_mode, "aborted", "操作已取消", 1)
     except Exception as exc:  # noqa: BLE001 - 下面统一转换，未知错误不吞掉

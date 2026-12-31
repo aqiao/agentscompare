@@ -88,7 +88,7 @@ tasks:
     acceptance:
       - python3 -m sample_duration 1h30m prints exactly 5400 followed by a newline to stdout and exits 0.
       - The pyproject console script is sample-duration = "sample_duration.__main__:main".
-      - A DurationError such as input "1d" prints error: followed by the exception message to stderr and exits 2.
+      - 'A DurationError such as input "1d" prints error: followed by the exception message to stderr and exits 2.'
       - Missing or extra positional arguments are handled by argparse and exit 2.
       - Successful CLI execution does not print an error to stderr.
     verification:

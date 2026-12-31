@@ -1,10 +1,10 @@
-# Switch the local structural checks to the A-05 validator after A-05 merges.
 import json
 import subprocess
 from pathlib import Path
 
 import pytest
-import yaml
+
+from agentscompare.specs import check_spec
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC_PATH = ROOT / "tests" / "fixtures" / "sample-requirements" / "sample-duration.yaml"
@@ -53,16 +53,19 @@ def assert_acyclic(tasks_by_id: dict[str, dict]) -> None:
 
 @pytest.mark.plan("A-04-AC2")
 def test_sample_requirement_structure_dependencies_and_base_commits(tmp_path):
-    spec = yaml.safe_load(SPEC_PATH.read_text(encoding="utf-8"))
+    spec = check_spec(SPEC_PATH)
 
-    requirement = spec["requirement"]
+    requirement = spec.requirement
     assert {"goal", "non_goals", "acceptance", "constraints"} <= requirement.keys()
     assert requirement["id"] == "REQ-sample-duration"
     assert requirement["version"] == 1
     assert requirement["project_id"] == "sample-duration"
 
-    tasks = spec["tasks"]
+    tasks = spec.tasks
     assert len(tasks) == 3
+    assert spec.order == list(EXPECTED_DEPENDENCIES)
+    assert len(spec.requirement_hash) == 64
+    assert set(spec.task_hashes) == set(EXPECTED_DEPENDENCIES)
     for task in tasks:
         assert REQUIRED_TASK_FIELDS <= task.keys(), task["id"]
         assert task["verification"]["command"] == TEST_COMMAND
