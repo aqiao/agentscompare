@@ -42,6 +42,12 @@ def _read_control_json(path: Path) -> dict[str, Any] | None:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
+    except ValueError as exc:
+        raise AgentsCompareError(
+            "adapter_control_file_invalid",
+            f"Adapter 控制文件不是有效的 JSON：{path}",
+            {"path": str(path)},
+        ) from exc
     if not isinstance(data, dict):
         raise AgentsCompareError(
             "adapter_control_file_invalid",
@@ -151,7 +157,7 @@ class SubprocessAgentProcess:
             ) from exc
 
         startup_ms = int((time.monotonic() - started_monotonic) * 1000)
-        pgid = os.getpgid(process.pid)
+        pgid = process.pid
         instance = cls(
             prepared,
             process,
@@ -159,16 +165,26 @@ class SubprocessAgentProcess:
             startup_ms=startup_ms,
             pgid=pgid,
         )
-        _write_control_json(
-            prepared.control_dir / "process.json",
-            {
-                "pid": process.pid,
-                "pgid": pgid,
-                "argv": list(prepared.argv),
-                "started_at": started_at,
-                "startup_ms": startup_ms,
-            },
-        )
+        try:
+            _write_control_json(
+                prepared.control_dir / "process.json",
+                {
+                    "pid": process.pid,
+                    "pgid": pgid,
+                    "argv": list(prepared.argv),
+                    "started_at": started_at,
+                    "startup_ms": startup_ms,
+                },
+            )
+        except BaseException:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+            if process.stdout is not None:
+                process.stdout.close()
+            raise
         return instance
 
     def poll(self) -> int | None:
@@ -204,35 +220,30 @@ class SubprocessAgentProcess:
 
     def terminate_group(self, reason: str, grace_seconds: float = 5.0) -> CancelResult:
         requested_at = _utc_now()
-        if self.poll() is not None:
+        already_exited = self.poll() is not None
+        if already_exited:
             self._record_exit()
-            return CancelResult(
-                reason=reason,
-                requested_at=requested_at,
-                signal_sent=None,
-                already_exited=True,
-                exit_code=self._process.returncode,
-            )
+        else:
+            self._cancelled = True
+            self._cancel_reason = reason
 
-        self._cancelled = True
-        self._cancel_reason = reason
-        signal_sent = "SIGTERM"
-        try:
-            os.killpg(self.pgid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
+        signal_sent = None
+        if _process_group_exists(self.pgid):
+            signal_sent = "SIGTERM"
+            try:
+                os.killpg(self.pgid, signal.SIGTERM)
+            except ProcessLookupError:
+                signal_sent = None
 
         deadline = time.monotonic() + grace_seconds
-        while time.monotonic() < deadline:
+        while _process_group_exists(self.pgid) and time.monotonic() < deadline:
             self.poll()
-            if self._process.returncode is not None and not _process_group_exists(self.pgid):
-                break
             time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
 
         if _process_group_exists(self.pgid):
-            signal_sent = "SIGKILL"
             try:
                 os.killpg(self.pgid, signal.SIGKILL)
+                signal_sent = "SIGKILL"
             except ProcessLookupError:
                 pass
 
@@ -242,7 +253,7 @@ class SubprocessAgentProcess:
             reason=reason,
             requested_at=requested_at,
             signal_sent=signal_sent,
-            already_exited=False,
+            already_exited=already_exited,
             exit_code=returncode,
         )
 
@@ -261,7 +272,11 @@ def _native_error(control_dir: Path, exit_data: Mapping[str, Any] | None) -> str
         if start_error is not None:
             return str(start_error)
     try:
-        error = (control_dir / "stderr.log").read_text(encoding="utf-8", errors="replace")
+        with (control_dir / "stderr.log").open("rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            size = stream.tell()
+            stream.seek(max(0, size - 16000))
+            error = stream.read().decode("utf-8", errors="replace")
     except FileNotFoundError:
         return None
     return error[-4000:] or None

@@ -12,6 +12,8 @@ from pathlib import Path
 
 import pytest
 
+import agentscompare.adapters.process as process_module
+import agentscompare.adapters.spi as spi_module
 from agentscompare.adapters import (
     ADAPTER_SPI_VERSION,
     AccountSnapshot,
@@ -338,6 +340,22 @@ def test_adapter_registry_rejects_unknown_name():
     assert error.value.details == {"agent_type": "does-not-exist"}
 
 
+def test_lazy_adapter_import_failure_preserves_registration(monkeypatch):
+    monkeypatch.delitem(spi_module._adapter_factories, "fake", raising=False)
+
+    def fail_import(name):
+        raise ModuleNotFoundError(name)
+
+    monkeypatch.setattr(spi_module.importlib, "import_module", fail_import)
+
+    for _ in range(2):
+        with pytest.raises(ModuleNotFoundError, match="agentscompare.adapters.fake"):
+            get_adapter("fake")
+    with pytest.raises(AgentsCompareError) as error:
+        register_adapter("fake", lambda: None)
+    assert error.value.code == "adapter_already_registered"
+
+
 def test_subprocess_writes_control_files_and_reads_lines(tmp_path):
     script = (
         "import sys; sys.stdout.buffer.write(b'first\\nsecond\\n'); "
@@ -370,6 +388,33 @@ def test_subprocess_writes_control_files_and_reads_lines(tmp_path):
     for name in ("process.json", "exit.json", "stderr.log"):
         assert stat.S_IMODE((prepared.control_dir / name).stat().st_mode) == 0o600
     assert (prepared.control_dir / "stderr.log").read_text(encoding="utf-8") == "warning\n"
+
+
+def test_subprocess_metadata_failure_kills_spawned_process(monkeypatch, tmp_path):
+    prepared = make_prepared(tmp_path, (sys.executable, "-c", "import time; time.sleep(60)"))
+    created = []
+    real_popen = process_module.subprocess.Popen
+
+    def capture_popen(*args, **kwargs):
+        process = real_popen(*args, **kwargs)
+        created.append(process)
+        return process
+
+    def fail_write(*args, **kwargs):
+        raise OSError("磁盘已满")
+
+    monkeypatch.setattr(process_module.subprocess, "Popen", capture_popen)
+    monkeypatch.setattr(process_module, "_write_control_json", fail_write)
+
+    with pytest.raises(OSError, match="磁盘已满"):
+        SubprocessAgentProcess.spawn(prepared)
+
+    process = created[0]
+    assert process.returncode == -signal.SIGKILL
+    assert process.stdout is not None
+    assert process.stdout.closed
+    with pytest.raises(ProcessLookupError):
+        os.killpg(process.pid, 0)
 
 
 def test_subprocess_wait_timeout_does_not_write_exit(tmp_path):
@@ -472,6 +517,56 @@ def test_terminate_group_kills_sigterm_ignoring_process_tree(tmp_path):
             pass
 
 
+def test_terminate_group_cleans_children_after_group_leader_exits(tmp_path):
+    script = textwrap.dedent(
+        """
+        import subprocess
+        import sys
+
+        subprocess.Popen([
+            sys.executable,
+            "-c",
+            "import os, signal, time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "print(os.getpid(), flush=True); "
+            "time.sleep(60)",
+        ])
+        """
+    )
+    prepared = make_prepared(tmp_path, (sys.executable, "-c", script))
+    process = SubprocessAgentProcess.spawn(prepared)
+    lines = process.iter_stdout_lines()
+    child_pid = int(next(lines))
+    assert process.wait(timeout=5) == 0
+
+    try:
+        result = process.terminate_group("清理残留进程", grace_seconds=0.1)
+
+        assert result.signal_sent == "SIGKILL"
+        assert result.already_exited
+        assert result.exit_code == 0
+        assert list(lines) == []
+        exit_json = read_json(prepared.control_dir / "exit.json")
+        assert not exit_json["cancelled"]
+        assert exit_json["cancel_reason"] is None
+        assert exit_json["exit_code"] == 0
+        assert exit_json["signal"] is None
+        deadline = time.monotonic() + 2
+        while live_group_processes(process.pgid) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert live_group_processes(process.pgid) == []
+        assert collect_from_control_dir(prepared).native_status == "completed"
+    finally:
+        try:
+            os.killpg(process.pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            os.kill(child_pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
 @pytest.mark.parametrize(
     ("process_json", "exit_json", "delivery", "native_status"),
     [
@@ -537,6 +632,19 @@ def test_collect_from_control_dir_maps_process_and_exit_states(
     assert result.exit_code == (exit_json["exit_code"] if exit_json is not None else None)
 
 
+@pytest.mark.parametrize("content", ["{", "[]"])
+def test_collect_rejects_invalid_control_json(tmp_path, content):
+    prepared = make_prepared(tmp_path)
+    path = prepared.control_dir / "process.json"
+    path.write_text(content, encoding="utf-8")
+
+    with pytest.raises(AgentsCompareError) as error:
+        collect_from_control_dir(prepared)
+
+    assert error.value.code == "adapter_control_file_invalid"
+    assert error.value.details == {"path": str(path)}
+
+
 def test_collect_uses_start_error_or_stderr_tail(tmp_path):
     failed_start = make_prepared(tmp_path / "start")
     write_json(
@@ -549,9 +657,10 @@ def test_collect_uses_start_error_or_stderr_tail(tmp_path):
     completed = make_prepared(tmp_path / "stderr")
     write_json(completed.control_dir / "process.json", process_data())
     write_json(completed.control_dir / "exit.json", exit_data(exit_code=3))
-    (completed.control_dir / "stderr.log").write_text("x" * 4001 + "末尾", encoding="utf-8")
+    stderr = "x" * 20000 + "界" * 4001
+    (completed.control_dir / "stderr.log").write_text(stderr, encoding="utf-8")
     result = collect_from_control_dir(completed)
-    assert result.native_error == ("x" * 4001 + "末尾")[-4000:]
+    assert result.native_error == stderr[-4000:]
     assert result.native_status == "failed"
 
 

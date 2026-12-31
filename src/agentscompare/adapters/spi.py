@@ -387,7 +387,7 @@ def register_adapter(name: str, factory: AdapterFactory) -> None:
 
 def get_adapter(name: str, **options: Any) -> AgentAdapter:
     if name not in _adapter_factories and name in _lazy_adapters:
-        module_name, attribute = _lazy_adapters.pop(name).split(":", 1)
+        module_name, attribute = _lazy_adapters[name].split(":", 1)
         module = importlib.import_module(module_name)
         _adapter_factories[name] = getattr(module, attribute)
     try:
