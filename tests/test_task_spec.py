@@ -221,13 +221,32 @@ def test_invalid_depends_on_does_not_hide_a_task_from_its_dependents():
 
 
 @pytest.mark.plan("A-05-AC1")
-def test_duplicate_dependencies_do_not_hide_a_task_from_its_dependents():
+def test_duplicate_dependencies_do_not_hide_a_dependency_cycle():
     data = make_spec()
     data["tasks"][0]["depends_on"] = ["B", "B"]
 
     assert issue_codes_and_paths(data) == {
-        ("invalid_value", "tasks[0].depends_on")
+        ("invalid_value", "tasks[0].depends_on"),
+        ("dependency_cycle", "tasks[1].depends_on"),
     }
+
+
+@pytest.mark.plan("A-05-AC1")
+def test_invalid_dependency_does_not_hide_other_missing_dependencies_or_cycles():
+    data = make_spec()
+    data["tasks"][0]["depends_on"] = ["nope", "bad id", "A"]
+
+    issues = validate_spec(data)
+
+    assert {(issue.code, issue.path) for issue in issues} == {
+        ("missing_dependency", "tasks[0].depends_on[0]"),
+        ("invalid_value", "tasks[0].depends_on[1]"),
+        ("dependency_cycle", "tasks[0].depends_on"),
+    }
+    assert next(issue for issue in issues if issue.code == "dependency_cycle").cycle == [
+        "A",
+        "A",
+    ]
 
 
 @pytest.mark.plan("A-05-AC1")
@@ -348,6 +367,104 @@ def test_load_spec_file_reports_parse_errors(tmp_path, content):
 
     assert caught.value.code == "spec_invalid"
     assert caught.value.details["issues"][0]["code"] == "parse_error"
+
+
+@pytest.mark.plan("A-05-AC1")
+@pytest.mark.parametrize(
+    "content",
+    [
+        "requirement:\n  title: 2024-13-01\n",
+        "requirement:\n  title: " + "9" * 5000 + "\n",
+        "requirement:\n  title: !!int abc\n",
+        "requirement:\n  title: !!bool abc\n",
+        "[" * 3000 + "]" * 3000,
+    ],
+    ids=["invalid-date", "oversized-integer", "invalid-int", "invalid-bool", "deep-nesting"],
+)
+def test_yaml_constructor_failures_are_single_line_parse_errors(tmp_path, content):
+    path = tmp_path / "spec.yaml"
+    path.write_text(content, encoding="utf-8")
+
+    with pytest.raises(AgentsCompareError) as caught:
+        check_spec(path)
+
+    assert caught.value.code == "spec_invalid"
+    assert len(caught.value.details["issues"]) == 1
+    issue = caught.value.details["issues"][0]
+    assert issue["code"] == "parse_error"
+    assert issue["path"] == "$"
+    assert "\n" not in issue["message"]
+
+
+@pytest.mark.plan("A-05-AC1")
+def test_self_referential_yaml_alias_is_a_parse_error(tmp_path):
+    path = tmp_path / "spec.yaml"
+    path.write_text("loop: &a [*a]\n", encoding="utf-8")
+
+    with pytest.raises(AgentsCompareError) as caught:
+        check_spec(path)
+
+    assert caught.value.code == "spec_invalid"
+    assert caught.value.details["issues"][0]["code"] == "parse_error"
+
+
+@pytest.mark.plan("A-05-AC1")
+def test_duplicate_yaml_mapping_keys_are_a_parse_error(tmp_path):
+    path = tmp_path / "spec.yaml"
+    path.write_text("requirement:\n  goal: first\n  goal: second\n", encoding="utf-8")
+
+    with pytest.raises(AgentsCompareError) as caught:
+        check_spec(path)
+
+    assert caught.value.code == "spec_invalid"
+    issue = caught.value.details["issues"][0]
+    assert issue["code"] == "parse_error"
+    assert "duplicate key" in issue["message"]
+
+
+@pytest.mark.plan("A-05-AC1")
+def test_direct_cyclic_data_is_an_invalid_value():
+    data = make_spec()
+    loop = []
+    loop.append(loop)
+    data["tasks"][0]["verification"]["loop"] = loop
+
+    assert issue_codes_and_paths(data) == {
+        ("invalid_value", "tasks[0].verification.loop[0]")
+    }
+
+
+@pytest.mark.plan("A-05-AC1")
+def test_surrogate_string_is_an_invalid_value_instead_of_a_hash_error(tmp_path):
+    data = make_spec()
+    data["requirement"]["title"] = "\ud800"
+    path = tmp_path / "spec.yaml"
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+
+    with pytest.raises(AgentsCompareError) as caught:
+        check_spec(path)
+
+    assert caught.value.code == "spec_invalid"
+    assert [(issue["code"], issue["path"]) for issue in caught.value.details["issues"]] == [
+        ("invalid_value", "requirement.title")
+    ]
+
+
+@pytest.mark.plan("A-05-AC1")
+def test_surrogate_object_key_has_an_encodable_issue_path(tmp_path):
+    data = make_spec()
+    data["tasks"][0]["verification"]["\ud800"] = "bad"
+    path = tmp_path / "spec.yaml"
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+
+    with pytest.raises(AgentsCompareError) as caught:
+        check_spec(path)
+
+    assert caught.value.code == "spec_invalid"
+    assert [(issue["code"], issue["path"]) for issue in caught.value.details["issues"]] == [
+        ("invalid_value", "tasks[0].verification.\\ud800")
+    ]
+    json.dumps(caught.value.details, ensure_ascii=False).encode("utf-8")
 
 
 def changed_value(value):

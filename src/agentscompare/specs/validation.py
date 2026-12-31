@@ -34,6 +34,40 @@ _TASK_HASH_KEYS = (
 )
 
 
+class _SpecLoader(yaml.SafeLoader):
+    def compose_node(self, parent: Any, index: Any) -> Any:
+        if self.check_event(yaml.AliasEvent):
+            event = self.peek_event()
+            raise yaml.constructor.ConstructorError(
+                None, None, "不支持 YAML 别名", event.start_mark
+            )
+        return super().compose_node(parent, index)
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+        self.flatten_mapping(node)
+        mapping = {}
+        for key_node, value_node in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            try:
+                duplicate = key in mapping
+            except TypeError as exc:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    "found unhashable key",
+                    key_node.start_mark,
+                ) from exc
+            if duplicate:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"found duplicate key: {key}",
+                    key_node.start_mark,
+                )
+            mapping[key] = self.construct_object(value_node, deep=deep)
+        return mapping
+
+
 @dataclass(frozen=True)
 class SpecIssue:
     code: str
@@ -82,6 +116,19 @@ def _validator() -> jsonschema.Draft202012Validator:
     return validator_class(schema)
 
 
+def _safe_text(value: Any) -> str:
+    return str(value).encode("utf-8", errors="backslashreplace").decode("utf-8")
+
+
+def _parse_error(path: Path, exc: BaseException) -> AgentsCompareError:
+    message = _safe_text(" ".join(str(exc).split()))
+    return AgentsCompareError(
+        "spec_invalid",
+        f"无法解析规格文件：{path}",
+        {"issues": [{"code": "parse_error", "path": "$", "message": message}]},
+    )
+
+
 def load_spec_file(path: Path) -> Any:
     spec_path = Path(path)
     try:
@@ -89,20 +136,19 @@ def load_spec_file(path: Path) -> Any:
     except FileNotFoundError as exc:
         raise AgentsCompareError("spec_not_found", f"规格文件不存在：{spec_path}") from exc
     except (UnicodeDecodeError, OSError) as exc:
-        raise AgentsCompareError(
-            "spec_invalid",
-            f"无法解析规格文件：{spec_path}",
-            {"issues": [{"code": "parse_error", "path": "$", "message": str(exc)}]},
-        ) from exc
+        raise _parse_error(spec_path, exc) from exc
 
     try:
-        data = yaml.safe_load(text)
-    except yaml.YAMLError as exc:
-        raise AgentsCompareError(
-            "spec_invalid",
-            f"无法解析规格文件：{spec_path}",
-            {"issues": [{"code": "parse_error", "path": "$", "message": str(exc)}]},
-        ) from exc
+        data = yaml.load(text, Loader=_SpecLoader)
+    except (
+        yaml.YAMLError,
+        ValueError,
+        KeyError,
+        TypeError,
+        OverflowError,
+        RecursionError,
+    ) as exc:
+        raise _parse_error(spec_path, exc) from exc
     if not isinstance(data, Mapping):
         issue = SpecIssue("parse_error", "$", "规格文件顶层必须是对象")
         raise AgentsCompareError(
@@ -187,29 +233,56 @@ def _format_path(parts: Iterator[Any]) -> str:
 
 
 def _child_path(parent: str, field: Any) -> str:
-    return f"{parent}.{field}" if parent != "$" else str(field)
+    field_text = _safe_text(field)
+    return f"{parent}.{field_text}" if parent != "$" else field_text
 
 
 def _json_compatibility_issues(data: Mapping) -> list[SpecIssue]:
     issues: list[SpecIssue] = []
-    pending = [(data, "$")]
+    pending = [(data, "$", False)]
+    active_containers: set[int] = set()
     while pending:
-        value, path = pending.pop()
-        if isinstance(value, dict):
-            for key, child in value.items():
-                child_path = _child_path(path, key)
-                if not isinstance(key, str):
-                    issues.append(
-                        SpecIssue("invalid_value", child_path, "对象的键必须是字符串")
-                    )
-                pending.append((child, child_path))
-        elif isinstance(value, list):
-            pending.extend(
-                (child, f"{path}[{index}]") for index, child in enumerate(value)
-            )
+        value, path, leaving = pending.pop()
+        if leaving:
+            active_containers.remove(id(value))
+            continue
+        if isinstance(value, (dict, list)):
+            identity = id(value)
+            if identity in active_containers:
+                issues.append(SpecIssue("invalid_value", path, "结构不能包含循环引用"))
+                continue
+            active_containers.add(identity)
+            pending.append((value, path, True))
+            if isinstance(value, dict):
+                for key, child in value.items():
+                    child_path = _child_path(path, key)
+                    if not isinstance(key, str):
+                        issues.append(
+                            SpecIssue("invalid_value", child_path, "对象的键必须是字符串")
+                        )
+                    else:
+                        try:
+                            key.encode("utf-8")
+                        except UnicodeEncodeError:
+                            issues.append(
+                                SpecIssue(
+                                    "invalid_value", child_path, "字符串必须能编码为 UTF-8"
+                                )
+                            )
+                    pending.append((child, child_path, False))
+            else:
+                pending.extend(
+                    (child, f"{path}[{index}]", False)
+                    for index, child in enumerate(value)
+                )
+        elif isinstance(value, str):
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                issues.append(SpecIssue("invalid_value", path, "字符串必须能编码为 UTF-8"))
         elif isinstance(value, float) and not math.isfinite(value):
             issues.append(SpecIssue("invalid_value", path, "数值必须是有限数"))
-        elif value is not None and not isinstance(value, (str, int, float, bool)):
+        elif value is not None and not isinstance(value, (int, float, bool)):
             issues.append(
                 SpecIssue(
                     "invalid_value",
@@ -237,7 +310,9 @@ def _issues_from_schema_error(error: jsonschema.ValidationError) -> list[SpecIss
         known_fields = set(error.schema.get("properties", {}))
         unknown_fields = [field for field in error.instance if field not in known_fields]
         return [
-            SpecIssue("unknown_field", _child_path(path, field), f"未知字段：{field}")
+            SpecIssue(
+                "unknown_field", _child_path(path, field), f"未知字段：{_safe_text(field)}"
+            )
             for field in unknown_fields
         ]
 
@@ -251,16 +326,15 @@ def _valid_task_id(task: Any) -> bool:
     return isinstance(task_id, str) and _ID_PATTERN.fullmatch(task_id) is not None
 
 
-def _valid_dependencies(task: Mapping) -> bool:
+def _valid_dependency_entries(task: Mapping) -> list[tuple[int, str]]:
     dependencies = task.get("depends_on")
-    return (
-        isinstance(dependencies, list)
-        and all(
-            isinstance(dependency, str) and _ID_PATTERN.fullmatch(dependency) is not None
-            for dependency in dependencies
-        )
-        and len(dependencies) == len(set(dependencies))
-    )
+    if not isinstance(dependencies, list):
+        return []
+    return [
+        (index, dependency)
+        for index, dependency in enumerate(dependencies)
+        if isinstance(dependency, str) and _ID_PATTERN.fullmatch(dependency) is not None
+    ]
 
 
 def _dependency_issues(data: Mapping) -> list[SpecIssue]:
@@ -283,9 +357,7 @@ def _dependency_issues(data: Mapping) -> list[SpecIssue]:
             tasks_by_id[task_id] = (index, task)
 
     for index, task in indexed_tasks:
-        if not _valid_dependencies(task):
-            continue
-        for dependency_index, dependency in enumerate(task["depends_on"]):
+        for dependency_index, dependency in _valid_dependency_entries(task):
             if dependency not in tasks_by_id:
                 issues.append(
                     SpecIssue(
@@ -296,11 +368,11 @@ def _dependency_issues(data: Mapping) -> list[SpecIssue]:
                 )
 
     graph = {
-        task_id: (
-            [dep for dep in task["depends_on"] if dep in tasks_by_id]
-            if _valid_dependencies(task)
-            else []
-        )
+        task_id: [
+            dependency
+            for _, dependency in _valid_dependency_entries(task)
+            if dependency in tasks_by_id
+        ]
         for task_id, (_, task) in tasks_by_id.items()
     }
     issues.extend(_cycle_issues(graph, tasks_by_id))
