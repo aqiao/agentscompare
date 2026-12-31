@@ -1,5 +1,8 @@
 import importlib.util
 import json
+import os
+import shlex
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -258,3 +261,306 @@ def test_remote_script_uses_target_home():
     assert str(fleet.remote_script(config, "frontend")) == (
         "/home/ec2-user/.local/lib/agentscompare/fleet_scheduler.py"
     )
+
+
+def test_create_local_release_preserves_previous_version(tmp_path):
+    release_root = tmp_path / "releases"
+    first_files = {
+        "fleet_scheduler.py": b"print('R1')\n",
+        "fleet-operating-rules.md": b"first rules\n",
+    }
+    first_dir = fleet.create_local_release(release_root, first_files, "R1")
+    first_bytes = {name: (first_dir / name).read_bytes() for name in first_files}
+    first_modes = {name: (first_dir / name).stat().st_mode for name in first_files}
+
+    second_dir = fleet.create_local_release(
+        release_root,
+        {"fleet_scheduler.py": b"print('R2')\n"},
+        "R2",
+    )
+
+    assert second_dir == release_root / "R2"
+    assert (release_root / "current").is_symlink()
+    assert os.readlink(release_root / "current") == "R2"
+    assert {name: (first_dir / name).read_bytes() for name in first_files} == first_bytes
+    assert {name: (first_dir / name).stat().st_mode for name in first_files} == first_modes
+
+
+def test_create_local_release_syntax_error_keeps_current_and_cleans_tmp(tmp_path):
+    release_root = tmp_path / "releases"
+    fleet.create_local_release(
+        release_root, {"fleet_scheduler.py": b"print('R1')\n"}, "R1"
+    )
+
+    with pytest.raises(SyntaxError):
+        fleet.create_local_release(
+            release_root,
+            {"fleet_scheduler.py": b"def broken(:\n"},
+            "R2",
+        )
+
+    assert os.readlink(release_root / "current") == "R1"
+    assert not (release_root / "R2").exists()
+    assert not list(release_root.glob(".tmp-*"))
+
+
+def test_create_local_release_prunes_oldest_versions(tmp_path):
+    release_root = tmp_path / "releases"
+    for index in range(5):
+        release_id = f"R{index}"
+        release_dir = fleet.create_local_release(
+            release_root,
+            {"fleet_scheduler.py": f"print('{release_id}')\n".encode()},
+            release_id,
+            keep=3,
+        )
+        os.utime(release_dir, (index, index))
+
+    release_dirs = [
+        path for path in release_root.iterdir() if path.is_dir() and not path.is_symlink()
+    ]
+    assert len(release_dirs) <= 3
+    assert not (release_root / "R0").exists()
+    assert not (release_root / "R1").exists()
+    assert (release_root / "current").resolve().is_dir()
+
+
+def test_create_local_release_cleanup_preserves_rolled_back_current(tmp_path, monkeypatch):
+    release_root = tmp_path / "releases"
+    for index in range(3):
+        release_id = f"R{index}"
+        release_dir = fleet.create_local_release(
+            release_root,
+            {"fleet_scheduler.py": f"print('{release_id}')\n".encode()},
+            release_id,
+            keep=3,
+        )
+        os.utime(release_dir, (index, index))
+
+    real_replace = os.replace
+
+    def rollback_after_activation(source, target):
+        real_replace(source, target)
+        if Path(source).name == ".current-R3.tmp":
+            rollback_link = release_root / ".rollback.tmp"
+            os.symlink("R0", rollback_link)
+            real_replace(rollback_link, release_root / "current")
+
+    monkeypatch.setattr(fleet.os, "replace", rollback_after_activation)
+
+    fleet.create_local_release(
+        release_root, {"fleet_scheduler.py": b"print('R3')\n"}, "R3", keep=3
+    )
+
+    assert os.readlink(release_root / "current") == "R0"
+    assert (release_root / "R0").is_dir()
+    release_dirs = [
+        path for path in release_root.iterdir() if path.is_dir() and not path.is_symlink()
+    ]
+    assert len(release_dirs) <= 3
+
+
+def test_create_local_release_sets_file_permissions(tmp_path):
+    release_dir = fleet.create_local_release(
+        tmp_path / "releases",
+        {
+            "fleet_scheduler.py": b"print('ok')\n",
+            "fleet_recovery.py": b"VALUE = 1\n",
+            "fleet-operating-rules.md": b"rules\n",
+        },
+        "R1",
+    )
+
+    assert release_dir.joinpath("fleet_scheduler.py").stat().st_mode & 0o777 == 0o755
+    assert release_dir.joinpath("fleet_recovery.py").stat().st_mode & 0o777 == 0o755
+    assert release_dir.joinpath("fleet-operating-rules.md").stat().st_mode & 0o777 == 0o644
+
+
+def test_link_legacy_paths_replaces_regular_files_with_absolute_symlinks(tmp_path):
+    legacy_dir = tmp_path / "legacy"
+    release_dir = tmp_path / "releases" / "R1"
+    legacy_dir.mkdir(parents=True)
+    release_dir.mkdir(parents=True)
+    names = ["fleet_scheduler.py", "fleet_recovery.py", "fleet-operating-rules.md"]
+    for name in names:
+        (legacy_dir / name).write_bytes(b"old")
+        (release_dir / name).write_bytes(f"new {name}".encode())
+
+    fleet.link_legacy_paths(legacy_dir, release_dir, names)
+
+    for name in names:
+        legacy_path = legacy_dir / name
+        assert legacy_path.is_symlink()
+        assert os.readlink(legacy_path) == str(release_dir / name)
+        assert legacy_path.read_bytes() == f"new {name}".encode()
+        assert not (legacy_dir / f".{name}.link-tmp").exists()
+
+
+def test_release_id_for_is_stable_and_content_sensitive():
+    files = {"fleet_scheduler.py": b"print('ok')\n", "rules.md": b"rules\n"}
+
+    release_id = fleet.release_id_for(files)
+
+    assert release_id == fleet.release_id_for(dict(reversed(list(files.items()))))
+    assert len(release_id) == 12
+    assert release_id != fleet.release_id_for({**files, "rules.md": b"changed\n"})
+
+
+def test_runtime_script_command_uses_resolved_module_path():
+    assert fleet.SELF_SCRIPT_FILE == Path(fleet.__file__).resolve()
+    assert fleet.runtime_script_command() == str(Path(fleet.__file__).resolve())
+
+
+def test_runtime_script_command_stays_on_version_loaded_through_symlink(
+    tmp_path, monkeypatch
+):
+    first_dir = tmp_path / "R1"
+    second_dir = tmp_path / "R2"
+    for release_dir in (first_dir, second_dir):
+        release_dir.mkdir()
+        (release_dir / "fleet_scheduler.py").write_bytes(SCRIPT.read_bytes())
+        (release_dir / "fleet_recovery.py").write_bytes(
+            SCRIPT.with_name("fleet_recovery.py").read_bytes()
+        )
+
+    legacy_script = tmp_path / "fleet_scheduler.py"
+    os.symlink(first_dir / "fleet_scheduler.py", legacy_script)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    spec = importlib.util.spec_from_file_location("fleet_release_r1", legacy_script)
+    loaded = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(loaded)
+    expected = str(first_dir / "fleet_scheduler.py")
+    assert loaded.runtime_script_command() == expected
+
+    next_link = tmp_path / ".fleet_scheduler.next"
+    os.symlink(second_dir / "fleet_scheduler.py", next_link)
+    os.replace(next_link, legacy_script)
+
+    assert legacy_script.resolve() == second_dir / "fleet_scheduler.py"
+    assert loaded.SELF_SCRIPT_FILE == first_dir / "fleet_scheduler.py"
+    assert loaded.runtime_script_command() == expected
+
+
+def test_run_daemon_uses_runtime_script_for_systemd_run(monkeypatch, tmp_path):
+    store = fleet.Store(tmp_path / "state.db")
+    config = {
+        "repository": "owner/repo",
+        "issue_label": "queued",
+        "max_parallel_issues": 1,
+        "poll_seconds": 1,
+    }
+    mutable_script = Path("/mutable/current/fleet_scheduler.py")
+    calls = []
+    monkeypatch.setattr(fleet, "Store", lambda: store)
+    monkeypatch.setattr(fleet, "ensure_labels", lambda current_config: None)
+    monkeypatch.setattr(fleet, "active_issue_recovery", lambda *args: None)
+    monkeypatch.setattr(fleet, "remote_script", lambda *args: mutable_script)
+
+    def fake_run_checked(arguments, **kwargs):
+        calls.append(arguments)
+        if arguments[:3] == ["gh", "issue", "list"]:
+            return SimpleNamespace(
+                stdout=json.dumps([{"number": 7, "title": "task", "body": "body"}])
+            )
+        return SimpleNamespace(stdout="")
+
+    def stop_daemon(seconds):
+        raise RuntimeError("stop daemon")
+
+    monkeypatch.setattr(fleet, "run_checked", fake_run_checked)
+    monkeypatch.setattr(fleet.time, "sleep", stop_daemon)
+
+    with pytest.raises(RuntimeError, match="stop daemon"):
+        fleet.run_daemon(config)
+
+    systemd_arguments = next(arguments for arguments in calls if arguments[0] == "systemd-run")
+    assert fleet.runtime_script_command() in systemd_arguments
+    assert str(mutable_script) not in systemd_arguments
+
+
+class RunTaskStore:
+    def issue(self, issue_number):
+        return {"context_json": json.dumps({"issue_body": "implement task"})}
+
+    def update_task(self, *args, **kwargs):
+        pass
+
+    def event(self, *args, **kwargs):
+        pass
+
+    def record_budget(self, *args, **kwargs):
+        pass
+
+
+def run_task_config():
+    return {
+        "repository": "owner/repo",
+        "base_branch": "main",
+        "review_rounds": 1,
+        "agent_timeout_seconds": 1,
+    }
+
+
+def run_task_row():
+    return {
+        "task_id": "api",
+        "role": "backend",
+        "spec_json": json.dumps({"id": "api", "title": "API", "goal": "Implement API"}),
+        "round": 0,
+    }
+
+
+def prepare_run_task_test(monkeypatch):
+    mutable_script = Path("/mutable/current/fleet_scheduler.py")
+    monkeypatch.setattr(fleet, "check_issue_budget", lambda *args: None)
+    monkeypatch.setattr(fleet, "ssh_to_role", lambda config, role: ["ssh", role])
+    monkeypatch.setattr(fleet, "remote_script", lambda *args: mutable_script)
+    monkeypatch.setattr(
+        fleet, "run_program_stage", lambda stage, function, on_incident: function()
+    )
+    return mutable_script
+
+
+def test_run_task_implement_uses_runtime_script(monkeypatch, tmp_path):
+    mutable_script = prepare_run_task_test(monkeypatch)
+    calls = []
+
+    def stop_after_command(arguments, **kwargs):
+        calls.append(arguments)
+        raise RuntimeError("stop after implement command")
+
+    monkeypatch.setattr(fleet, "run_checked", stop_after_command)
+
+    with pytest.raises(RuntimeError, match="stop after implement command"):
+        fleet.run_task(run_task_config(), RunTaskStore(), 12, run_task_row(), tmp_path)
+
+    expected = f"python3.12 {shlex.quote(fleet.runtime_script_command())} remote-implement"
+    assert calls[0][-1] == expected
+    assert str(mutable_script) not in calls[0][-1]
+
+
+def test_run_task_review_uses_runtime_script(monkeypatch, tmp_path):
+    mutable_script = prepare_run_task_test(monkeypatch)
+    calls = []
+
+    def fake_run_checked(arguments, **kwargs):
+        calls.append(arguments)
+        command = arguments[-1]
+        if command.endswith("remote-implement"):
+            return SimpleNamespace(stdout=json.dumps({"head_commit": "abc", "usage": {}}))
+        if arguments[:3] == ["gh", "pr", "list"]:
+            return SimpleNamespace(stdout="https://github.com/owner/repo/pull/12\n")
+        if command.endswith("remote-review"):
+            raise RuntimeError("stop after review command")
+        raise AssertionError(f"unexpected command: {arguments}")
+
+    monkeypatch.setattr(fleet, "run_checked", fake_run_checked)
+
+    with pytest.raises(RuntimeError, match="stop after review command"):
+        fleet.run_task(run_task_config(), RunTaskStore(), 12, run_task_row(), tmp_path)
+
+    review_command = next(arguments[-1] for arguments in calls if "remote-review" in arguments[-1])
+    expected = f"python3.12 {shlex.quote(fleet.runtime_script_command())} remote-review"
+    assert review_command == expected
+    assert str(mutable_script) not in review_command
