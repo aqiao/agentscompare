@@ -164,6 +164,10 @@ def test_generic_jsonl_skips_blank_lines(data: bytes) -> None:
         (b'["secret"]', "not_object", "line is not a JSON object"),
         (b'{"value":NaN}', "invalid_json", "line is not valid JSON"),
         (b'{"value":Infinity}', "invalid_json", "line is not valid JSON"),
+        (b'{"value":"\\ud800"}', "invalid_json", "line is not valid JSON"),
+        (b'{"\\ud800":"value"}', "invalid_json", "line is not valid JSON"),
+        (b'{"value":1e400}', "invalid_json", "line is not valid JSON"),
+        (b'{"value":-1e400}', "invalid_json", "line is not valid JSON"),
     ],
 )
 def test_generic_jsonl_returns_metadata_only_parse_failure(
@@ -188,6 +192,20 @@ def test_generic_jsonl_returns_metadata_only_parse_failure(
         "converter_version": "1",
     }
     assert "secret" not in str(event.payload)
+
+
+@pytest.mark.plan("A-07-AC3")
+def test_generic_jsonl_accepts_valid_surrogate_pair() -> None:
+    converter = get_converter(DEFAULT_CONVERTER)
+    line = RawLine(1, b'{"emoji":"\\ud83d\\ude00"}', RECEIVED_AT)
+
+    events = converter.convert(line)
+
+    assert events == [ConvertedEvent("agent.raw_event", {"data": {"emoji": "😀"}}, None)]
+    envelope = build_envelope("run-1", 1, line.line_no, events[0], RECEIVED_AT)
+    serialized = serialize_envelope(envelope)
+    assert "😀".encode() in serialized
+    assert parse_envelope_line(serialized) == envelope
 
 
 @pytest.mark.plan("A-07-AC3")

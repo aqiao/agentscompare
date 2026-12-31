@@ -59,6 +59,10 @@ class GenericJsonlConverter:
             return [_parse_failure(self, line, "invalid_json", "line is not valid JSON")]
         if not isinstance(value, dict):
             return [_parse_failure(self, line, "not_object", "line is not a JSON object")]
+        try:
+            json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        except ValueError:
+            return [_parse_failure(self, line, "invalid_json", "line is not valid JSON")]
         return [ConvertedEvent("agent.raw_event", {"data": value}, None)]
 
 
