@@ -7,11 +7,11 @@ import pytest
 
 from agentscompare.errors import AgentsCompareError
 from agentscompare.store import connect, current_version, migrate, transaction
-from agentscompare.store.migrations import split_statements
+from agentscompare.store.migrations import load_migrations, split_statements
 
 # 架构文档 6.2 节中阶段 A 范围内的实体（见 0001_phase_a.sql 的说明）。
 EXPECTED_COLUMNS: dict[str, set[str]] = {
-    "project": {"id", "name", "repo_path", "default_branch", "created_at"},
+    "project": {"id", "name", "repo_path", "default_branch", "base_commit", "created_at"},
     "requirement": {
         "id",
         "version",
@@ -210,13 +210,15 @@ def test_fresh_database_matches_architecture_entities(db):
 def test_migrate_is_idempotent(tmp_path):
     conn = connect(tmp_path / "state.db")
     try:
-        assert migrate(conn) == [1]
+        migrations = load_migrations()
+        latest_version = migrations[-1].version
+        assert migrate(conn) == [migration.version for migration in migrations]
         schema_before = conn.execute("SELECT sql FROM sqlite_master ORDER BY name").fetchall()
         rows_before = conn.execute("SELECT version, name FROM schema_version").fetchall()
 
         assert migrate(conn) == []
 
-        assert current_version(conn) == 1
+        assert current_version(conn) == latest_version
         assert conn.execute("SELECT version, name FROM schema_version").fetchall() == rows_before
         assert (
             conn.execute("SELECT sql FROM sqlite_master ORDER BY name").fetchall() == schema_before

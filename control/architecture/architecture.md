@@ -223,8 +223,10 @@ agentscompare 控制进程
 #### Project
 
 ```text
-id, name, repo_path, default_branch, created_at
+id, name, repo_path, default_branch, base_commit, created_at
 ```
+
+`repo_path` 是相对于工作区的路径，`base_commit` 是项目登记时仓库 HEAD 的 SHA。
 
 #### Requirement
 
