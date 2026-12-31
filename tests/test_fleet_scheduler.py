@@ -1,4 +1,6 @@
+import base64
 import importlib.util
+import io
 import json
 import os
 import shlex
@@ -564,3 +566,104 @@ def test_run_task_review_uses_runtime_script(monkeypatch, tmp_path):
     expected = f"python3.12 {shlex.quote(fleet.runtime_script_command())} remote-review"
     assert review_command == expected
     assert str(mutable_script) not in review_command
+
+
+def prepare_deploy_test(monkeypatch, tmp_path, returncode=0):
+    config = fleet.load_config(str(SCRIPT.parents[1] / "control/fleet-agents.json"))
+    config_path = tmp_path / "fleet.json"
+    config_path.write_text(json.dumps(config))
+    calls = []
+
+    def fake_run(arguments, **kwargs):
+        calls.append({"arguments": arguments, "input": kwargs.get("input")})
+        return SimpleNamespace(
+            returncode=returncode,
+            stdout=b"",
+            stderr=b"remote release failed" if returncode else b"",
+        )
+
+    monkeypatch.setattr(fleet.subprocess, "run", fake_run)
+    return config, config_path, calls
+
+
+def release_bootstrap(command):
+    prefix = 'python3.12 -c "import base64;exec(base64.b64decode(\''
+    suffix = '\'))"'
+    assert command.startswith(prefix)
+    assert command.endswith(suffix)
+    return base64.b64decode(command[len(prefix) : -len(suffix)]).decode()
+
+
+def test_deploy_publishes_release_payload_without_overwriting_legacy_scripts(
+    monkeypatch, tmp_path, capsys
+):
+    config, config_path, calls = prepare_deploy_test(monkeypatch, tmp_path)
+
+    fleet.deploy(config, str(config_path), roles=["backend"])
+
+    assert len(calls) == 2
+    release_call, config_call = calls
+    assert release_call["arguments"][-1].startswith("python3.12 -c ")
+    payload = json.loads(release_call["input"])
+    expected_files = {
+        "fleet_scheduler.py": SCRIPT.read_bytes(),
+        "fleet_recovery.py": SCRIPT.with_name("fleet_recovery.py").read_bytes(),
+    }
+    rules_path = SCRIPT.with_name("fleet-operating-rules.md")
+    if rules_path.exists():
+        expected_files[rules_path.name] = rules_path.read_bytes()
+    assert payload["release_id"] == fleet.release_id_for(expected_files)
+    assert payload["keep"] == fleet.RELEASE_KEEP
+    assert payload["legacy_names"] == list(expected_files)
+    assert base64.b64decode(payload["files"]["fleet_scheduler.py"]) == SCRIPT.read_bytes()
+    assert set(payload["files"]) == set(expected_files)
+    commands = [call["arguments"][-1] for call in calls]
+    assert not any(
+        "install -D" in command
+        and ("fleet_scheduler.py" in command or "fleet_recovery.py" in command)
+        for command in commands
+    )
+    assert "install -D -m 0600 /dev/stdin" in config_call["arguments"][-1]
+    assert config_call["input"] == config_path.read_bytes()
+    assert capsys.readouterr().out.strip() == f"deployed backend {payload['release_id']}"
+
+
+def test_deploy_bootstrap_installs_release_and_replaces_legacy_files(
+    monkeypatch, tmp_path
+):
+    config, config_path, calls = prepare_deploy_test(monkeypatch, tmp_path)
+    fleet.deploy(config, str(config_path), roles=["backend"])
+    release_call = calls[0]
+    payload = json.loads(release_call["input"])
+    bootstrap = release_bootstrap(release_call["arguments"][-1])
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    legacy_dir = tmp_path / ".local/lib/agentscompare"
+    legacy_dir.mkdir(parents=True)
+    legacy_script = legacy_dir / "fleet_scheduler.py"
+    original_content = b"original legacy inode\n"
+    legacy_script.write_bytes(original_content)
+
+    with legacy_script.open("rb") as original_script:
+        monkeypatch.setattr(sys, "stdin", io.StringIO(release_call["input"].decode()))
+        exec(bootstrap, {"__name__": "release_bootstrap"})
+        original_script.seek(0)
+        assert original_script.read() == original_content
+
+    release_root = tmp_path / ".local/share/agentscompare-fleet/releases"
+    release_dir = release_root / payload["release_id"]
+    assert os.readlink(release_root / "current") == payload["release_id"]
+    for name in payload["legacy_names"]:
+        legacy_path = legacy_dir / name
+        assert legacy_path.is_symlink()
+        assert legacy_path.resolve() == release_dir / name
+        assert legacy_path.read_bytes() == base64.b64decode(payload["files"][name])
+
+
+def test_deploy_raises_remote_stderr(monkeypatch, tmp_path):
+    config, config_path, calls = prepare_deploy_test(monkeypatch, tmp_path, returncode=1)
+
+    with pytest.raises(fleet.FleetError, match="remote release failed"):
+        fleet.deploy(config, str(config_path), roles=["backend"])
+
+    assert len(calls) == 1

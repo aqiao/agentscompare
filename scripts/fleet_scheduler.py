@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -1866,46 +1867,81 @@ def local_ssh(config: dict[str, Any], role: str) -> list[str]:
 
 def deploy(config: dict[str, Any], config_path: str | None, roles: list[str] | None = None) -> None:
     script_path = Path(__file__).resolve()
-    script_data = script_path.read_bytes()
-    recovery_path = script_path.parent / "fleet_recovery.py"
-    recovery_data = recovery_path.read_bytes() if recovery_path.exists() else b""
+    files = {
+        "fleet_scheduler.py": script_path.read_bytes(),
+        "fleet_recovery.py": script_path.with_name("fleet_recovery.py").read_bytes(),
+    }
+    rules_path = script_path.parent / "fleet-operating-rules.md"
+    if rules_path.exists():
+        files["fleet-operating-rules.md"] = rules_path.read_bytes()
+    release_id = release_id_for(files)
+    payload = json.dumps(
+        {
+            "release_id": release_id,
+            "keep": RELEASE_KEEP,
+            "files": {
+                name: base64.b64encode(content).decode() for name, content in files.items()
+            },
+            "legacy_names": list(files),
+        }
+    ).encode()
+    bootstrap = (
+        "import base64\n"
+        "import hashlib\n"
+        "import json\n"
+        "import os\n"
+        "import shutil\n"
+        "import sys\n"
+        "from pathlib import Path\n\n"
+        f"RELEASES_SUFFIX = {RELEASES_SUFFIX!r}\n\n"
+        f"{inspect.getsource(release_id_for)}\n"
+        f"{inspect.getsource(create_local_release)}\n"
+        f"{inspect.getsource(link_legacy_paths)}\n"
+        "payload = json.load(sys.stdin)\n"
+        "files = {\n"
+        "    name: base64.b64decode(content)\n"
+        "    for name, content in payload['files'].items()\n"
+        "}\n"
+        "final_dir = create_local_release(\n"
+        "    Path.home() / RELEASES_SUFFIX,\n"
+        "    files,\n"
+        "    payload['release_id'],\n"
+        "    payload['keep'],\n"
+        ")\n"
+        "link_legacy_paths(\n"
+        "    Path.home() / '.local/lib/agentscompare',\n"
+        "    final_dir,\n"
+        "    payload['legacy_names'],\n"
+        ")\n"
+        "print(final_dir)\n"
+    )
+    encoded = base64.b64encode(bootstrap.encode()).decode()
+    command = f"python3.12 -c \"import base64;exec(base64.b64decode('{encoded}'))\""
     resolved_config = Path(config_path).expanduser() if config_path else local_config_path()
     config_data = resolved_config.read_bytes()
     selected_roles = roles or sorted(ROLE_NAMES)
 
-    # Ship helper module before main script so workers never import a missing dependency.
-    if recovery_data:
-        for role in selected_roles:
-            target = (
-                Path(config["roles"][role]["home"]) / ".local/lib/agentscompare/fleet_recovery.py"
-            )
-            process = subprocess.run(
-                local_ssh(config, role)
-                + [f"install -D -m 0755 /dev/stdin {shlex.quote(str(target))}"],
-                input=recovery_data,
-                capture_output=True,
-                check=False,
-            )
-            if process.returncode != 0:
-                raise FleetError(process.stderr.decode(errors="replace"))
-
     for role in selected_roles:
-        script_target = remote_script(config, role)
+        process = subprocess.run(
+            local_ssh(config, role) + [command],
+            input=payload,
+            capture_output=True,
+            check=False,
+        )
+        if process.returncode != 0:
+            raise FleetError(process.stderr.decode(errors="replace"))
+
         config_target = remote_config_path(role, config)
-        for content, target, mode in (
-            (script_data, script_target, "0755"),
-            (config_data, config_target, "0600"),
-        ):
-            process = subprocess.run(
-                local_ssh(config, role)
-                + [f"install -D -m {mode} /dev/stdin {shlex.quote(str(target))}"],
-                input=content,
-                capture_output=True,
-                check=False,
-            )
-            if process.returncode != 0:
-                raise FleetError(process.stderr.decode(errors="replace"))
-        print(f"deployed {role}")
+        process = subprocess.run(
+            local_ssh(config, role)
+            + [f"install -D -m 0600 /dev/stdin {shlex.quote(str(config_target))}"],
+            input=config_data,
+            capture_output=True,
+            check=False,
+        )
+        if process.returncode != 0:
+            raise FleetError(process.stderr.decode(errors="replace"))
+        print(f"deployed {role} {release_id}")
 
 
 def install_service(config: dict[str, Any]) -> None:
