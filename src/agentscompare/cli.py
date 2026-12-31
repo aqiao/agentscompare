@@ -17,6 +17,14 @@ from agentscompare import __version__, paths, store
 from agentscompare.errors import AgentsCompareError
 from agentscompare.output import emit_error, emit_ok
 from agentscompare.projects import register_project
+from agentscompare.specs import check_spec
+from agentscompare.tasks import (
+    approve_task,
+    create_requirement,
+    get_task,
+    list_task_versions,
+    task_spec_hash,
+)
 
 app = typer.Typer(
     name="agentscompare",
@@ -25,6 +33,10 @@ app = typer.Typer(
 )
 project_app = typer.Typer(help="管理被评测项目。")
 app.add_typer(project_app, name="project")
+requirement_app = typer.Typer(help="管理 Requirement 规格。")
+app.add_typer(requirement_app, name="requirement")
+task_app = typer.Typer(help="校验、查询和批准 Task。")
+app.add_typer(task_app, name="task")
 
 
 @app.callback(invoke_without_command=True)
@@ -47,6 +59,14 @@ def root(
         raise typer.Exit(0)
 
 
+def _emit_data(ctx: typer.Context, data: dict) -> None:
+    if ctx.obj["json"]:
+        emit_ok(data)
+    else:
+        for key, value in data.items():
+            typer.echo(f"{key}: {value}")
+
+
 @app.command("paths")
 def show_paths(ctx: typer.Context) -> None:
     """显示解析后的工作区、运行时目录和沙箱根目录。"""
@@ -55,11 +75,7 @@ def show_paths(ctx: typer.Context) -> None:
         "runtime": str(paths.runtime_root()),
         "sandbox_root": str(paths.sandbox_root()),
     }
-    if ctx.obj["json"]:
-        emit_ok(data)
-    else:
-        for key, value in data.items():
-            typer.echo(f"{key}: {value}")
+    _emit_data(ctx, data)
 
 
 @project_app.command("add")
@@ -72,12 +88,83 @@ def add_project(ctx: typer.Context, path: Path) -> None:
     finally:
         conn.close()
 
-    data = asdict(record)
-    if ctx.obj["json"]:
-        emit_ok(data)
-    else:
-        for key, value in data.items():
-            typer.echo(f"{key}: {value}")
+    _emit_data(ctx, asdict(record))
+
+
+@requirement_app.command("create")
+def requirement_create(ctx: typer.Context, spec_path: Path) -> None:
+    """校验并导入 Requirement 及其 Task，按内容哈希分配版本。"""
+    conn = store.connect(store.default_db_path())
+    try:
+        store.migrate(conn)
+        result = create_requirement(conn, spec_path)
+    finally:
+        conn.close()
+
+    _emit_data(ctx, asdict(result))
+
+
+@task_app.command("validate")
+def task_validate(ctx: typer.Context, spec_path: Path) -> None:
+    """只校验规格文件，不访问数据库。"""
+    spec = check_spec(spec_path)
+    data = {
+        "spec_path": str(spec.path),
+        "requirement_id": spec.requirement["id"],
+        "requirement_hash": spec.requirement_hash,
+        "tasks": [
+            {"id": task["id"], "spec_hash": spec.task_hashes[task["id"]]}
+            for task in spec.tasks
+        ],
+        "order": spec.order,
+    }
+    _emit_data(ctx, data)
+
+
+@task_app.command("approve")
+def task_approve(
+    ctx: typer.Context,
+    task_id: str,
+    version: int | None = typer.Option(None, "--version", min=1),
+) -> None:
+    """人工批准最新或指定的 draft Task 版本，使其进入 ready。"""
+    conn = store.connect(store.default_db_path())
+    try:
+        store.migrate(conn)
+        previous = get_task(conn, task_id, version)
+        record = approve_task(conn, task_id, version)
+    finally:
+        conn.close()
+
+    _emit_data(
+        ctx,
+        {
+            "id": record.id,
+            "version": record.version,
+            "status": record.status,
+            "previous_status": previous.status,
+        },
+    )
+
+
+@task_app.command("show")
+def task_show(
+    ctx: typer.Context,
+    task_id: str,
+    version: int | None = typer.Option(None, "--version", min=1),
+) -> None:
+    """显示 Task 的指定版本或最新版本及全部历史版本号。"""
+    conn = store.connect(store.default_db_path())
+    try:
+        store.migrate(conn)
+        record = get_task(conn, task_id, version)
+        data = asdict(record)
+        data["versions"] = list_task_versions(conn, task_id)
+        data["spec_hash"] = task_spec_hash(record)
+    finally:
+        conn.close()
+
+    _emit_data(ctx, data)
 
 
 def _fail(
