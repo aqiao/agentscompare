@@ -1,0 +1,528 @@
+"""Run 执行监督、进程组停止和候选证据回收。"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import subprocess
+import threading
+import time
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from agentscompare import artifacts, leases, runs
+from agentscompare.adapters.process import (
+    _read_control_json,
+    _write_control_json,
+    _write_exit,
+)
+from agentscompare.adapters.spi import (
+    AgentAdapter,
+    AgentProcess,
+    AgentProfile,
+    CancelResult,
+    CandidateResult,
+    ExecutionPolicy,
+    PreparedRun,
+    RunSpec,
+    Unsupported,
+)
+from agentscompare.errors import AgentsCompareError
+from agentscompare.events import EventRecorder
+from agentscompare.sandbox import load_sandbox, prepare_run_sandbox, sandbox_env
+from agentscompare.store import connect
+
+_GIT_ENV_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+)
+
+
+@dataclass(frozen=True)
+class RunControlOptions:
+    timeout_seconds: float | None = None
+    grace_seconds: float = 5.0
+    heartbeat_interval: float = 2.0
+    lease_ttl: float = 30.0
+    poll_interval: float = 0.1
+
+    def __post_init__(self) -> None:
+        if self.timeout_seconds is not None and self.timeout_seconds < 0:
+            raise AgentsCompareError("run_control_options_invalid", "timeout_seconds 不能为负数")
+        if self.grace_seconds < 0:
+            raise AgentsCompareError("run_control_options_invalid", "grace_seconds 不能为负数")
+        if self.heartbeat_interval <= 0 or self.lease_ttl <= 0 or self.poll_interval <= 0:
+            raise AgentsCompareError(
+                "run_control_options_invalid", "心跳、租约和轮询间隔必须大于零"
+            )
+
+
+@dataclass(frozen=True)
+class RunOutcome:
+    run_id: str
+    status: str
+    exit_reason: str
+    candidate: CandidateResult
+    cancel: CancelResult | None
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _timestamp(value: datetime) -> str:
+    return value.isoformat(timespec="milliseconds")
+
+
+def _prepared_path(path: Path) -> Path:
+    path = Path(path)
+    if path.name == "prepared.json":
+        return path
+    direct = path / "prepared.json"
+    if direct.is_file():
+        return direct
+    return path / "adapter" / "prepared.json"
+
+
+def _write_prepared(prepared: PreparedRun) -> None:
+    _write_control_json(
+        prepared.control_dir / "prepared.json",
+        {
+            "run_spec": asdict(prepared.run_spec),
+            "adapter_name": prepared.adapter_name,
+            "adapter_version": prepared.adapter_version,
+            "sandbox_path": str(prepared.sandbox.path),
+            "argv": list(prepared.argv),
+            "cwd": str(prepared.cwd),
+            "control_dir": str(prepared.control_dir),
+            "converter_name": prepared.converter_name,
+            "state": dict(prepared.state),
+        },
+    )
+
+
+def load_prepared(sandbox_path_or_control_dir: Path) -> PreparedRun:
+    """从 prepared.json 恢复执行参数，并重新生成沙箱环境。"""
+    path = _prepared_path(Path(sandbox_path_or_control_dir))
+    data = _read_control_json(path)
+    if data is None:
+        raise AgentsCompareError(
+            "prepared_run_not_found", f"Run prepared.json 不存在：{path}", {"path": str(path)}
+        )
+    try:
+        sandbox_path = Path(data["sandbox_path"])
+        sandbox = load_sandbox(sandbox_path, root=sandbox_path.parent)
+        state = data["state"]
+        if not isinstance(state, dict):
+            raise TypeError("state 必须是 JSON object")
+        return PreparedRun(
+            run_spec=RunSpec(**data["run_spec"]),
+            adapter_name=data["adapter_name"],
+            adapter_version=data["adapter_version"],
+            sandbox=sandbox,
+            argv=tuple(data["argv"]),
+            env=sandbox_env(sandbox),
+            cwd=Path(data["cwd"]),
+            control_dir=Path(data["control_dir"]),
+            converter_name=data["converter_name"],
+            state=state,
+        )
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        raise AgentsCompareError(
+            "prepared_run_invalid",
+            f"Run prepared.json 无效：{path}；{exc}",
+            {"path": str(path), "error": str(exc)},
+        ) from exc
+
+
+def _git_changed_files(prepared: PreparedRun) -> dict[str, Any]:
+    env = os.environ.copy()
+    for name in _GIT_ENV_VARS:
+        env.pop(name, None)
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    try:
+        result = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(prepared.sandbox.repo_dir),
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+            ],
+            capture_output=True,
+            check=False,
+            env=env,
+        )
+    except FileNotFoundError as exc:
+        raise AgentsCompareError("git_not_found", "找不到 git，无法回收变更文件清单") from exc
+    if result.returncode != 0:
+        raise AgentsCompareError(
+            "changed_files_failed",
+            "无法生成沙箱变更文件清单",
+            {
+                "run_id": prepared.run_spec.run_id,
+                "stderr": result.stderr.decode(errors="replace")[-4000:],
+            },
+        )
+
+    entries = result.stdout.split(b"\0")
+    files = []
+    index = 0
+    while index < len(entries):
+        entry = entries[index]
+        index += 1
+        if not entry:
+            continue
+        if len(entry) < 4:
+            raise AgentsCompareError(
+                "changed_files_failed", "git status 返回了无法识别的 porcelain 记录"
+            )
+        status = os.fsdecode(entry[:2]).strip()
+        files.append({"path": os.fsdecode(entry[3:]), "status": status})
+        if status.startswith(("R", "C")):
+            index += 1
+    return {"base_commit": prepared.sandbox.base_commit, "files": files}
+
+
+def _store_artifact(
+    conn: sqlite3.Connection,
+    run_id: str,
+    name: str,
+    data: bytes,
+    kind: str,
+    runtime_dir: Path | None,
+) -> artifacts.ArtifactRecord:
+    relative = f"runs/{run_id}/{name}"
+    target = artifacts.run_dir(run_id, runtime_dir=runtime_dir) / name
+    if target.exists():
+        sha256, size = artifacts.file_digest(target)
+        row = conn.execute(
+            """
+            SELECT * FROM artifact
+            WHERE run_id = ? AND path = ? AND sha256 = ? AND size_bytes = ?
+            """,
+            (run_id, relative, sha256, size),
+        ).fetchone()
+        if row is not None:
+            return artifacts.ArtifactRecord(**dict(row))
+        previous = conn.execute(
+            "SELECT 1 FROM artifact WHERE run_id = ? AND path = ?", (run_id, relative)
+        ).fetchone()
+        if previous is not None:
+            raise AgentsCompareError(
+                "artifact_conflict", f"产物内容在回收后发生变化：{target}", {"path": relative}
+            )
+        return artifacts.register_artifact(conn, run_id, name, kind, runtime_dir=runtime_dir)
+    return artifacts.write_artifact(conn, run_id, name, data, kind, runtime_dir=runtime_dir)
+
+
+def collect_run(
+    conn: sqlite3.Connection,
+    run_id: str,
+    adapter: AgentAdapter,
+    prepared: PreparedRun,
+    *,
+    runtime_dir: Path | None = None,
+) -> CandidateResult:
+    """回收控制日志和工作区清单；重复调用不会重复登记相同产物。"""
+    for name, kind in (
+        ("stdout.log", "raw_log"),
+        ("stderr.log", "raw_log"),
+        ("process.json", "result"),
+        ("exit.json", "result"),
+    ):
+        source = prepared.control_dir / name
+        if source.is_file():
+            _store_artifact(conn, run_id, name, source.read_bytes(), kind, runtime_dir)
+    changed = json.dumps(_git_changed_files(prepared), ensure_ascii=False, indent=2) + "\n"
+    _store_artifact(
+        conn,
+        run_id,
+        "changed-files.json",
+        changed.encode("utf-8"),
+        "result",
+        runtime_dir,
+    )
+    return adapter.collect(prepared)
+
+
+class _EventStream:
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        adapter: AgentAdapter,
+        prepared: PreparedRun,
+        process: AgentProcess,
+        runtime_dir: Path | None,
+    ) -> None:
+        self._adapter = adapter
+        self._prepared = prepared
+        self._process = process
+        self._runtime_dir = runtime_dir
+        self._errors: list[BaseException] = []
+        database = conn.execute("PRAGMA database_list").fetchone()[2]
+        if not database:
+            raise AgentsCompareError("run_database_required", "Run 监督需要文件型 SQLite 数据库")
+        self._database = Path(database)
+        self._thread = threading.Thread(
+            target=self._record,
+            name=f"run-events-{prepared.run_spec.run_id}",
+            daemon=True,
+        )
+        self._closed = False
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def _record(self) -> None:
+        conn = connect(self._database)
+        try:
+            with EventRecorder(
+                conn,
+                self._prepared.run_spec.run_id,
+                converter=self._prepared.converter_name,
+                runtime_dir=self._runtime_dir,
+            ) as recorder:
+                for event in self._adapter.stream_events(self._process):
+                    recorder.record_raw_line(event.data, received_at=event.received_at)
+        except BaseException as exc:
+            self._errors.append(exc)
+        finally:
+            conn.close()
+
+    def close(self, *, stop: bool = False, suppress_errors: bool = False) -> None:
+        if self._closed:
+            return
+
+        if stop:
+            stop_stdout = getattr(self._process, "stop_stdout", None)
+            if stop_stdout is not None:
+                stop_stdout()
+        self._thread.join(timeout=10)
+        if self._thread.is_alive():
+            if suppress_errors:
+                return
+            raise AgentsCompareError(
+                "run_event_stream_stuck", "Agent 事件读取线程在进程结束后仍未退出"
+            )
+        self._closed = True
+        if self._errors and not suppress_errors:
+            error = self._errors[0]
+            if isinstance(error, AgentsCompareError):
+                raise error
+            raise AgentsCompareError(
+                "run_event_recording_failed", f"记录 Agent 事件失败：{error}"
+            ) from error
+
+
+def _require_owned_lease(
+    conn: sqlite3.Connection, run_id: str, owner_id: str
+) -> leases.LeaseRecord:
+    lease = leases.get_lease(conn, run_id)
+    if lease is None or lease.owner_id != owner_id or lease.released_at is not None:
+        raise AgentsCompareError(
+            "run_lease_lost",
+            f"控制进程已失去 Run 租约：{run_id}",
+            {"run_id": run_id, "owner_id": owner_id},
+        )
+    return lease
+
+
+def _record_candidate(conn: sqlite3.Connection, run_id: str, candidate: CandidateResult) -> None:
+    if candidate.agent_session_id is not None:
+        runs.update_run_runtime(conn, run_id, agent_session_id=candidate.agent_session_id)
+    runs.record_agent_outcome(
+        conn,
+        run_id,
+        delivery=candidate.delivery,
+        native_status=candidate.native_status,
+    )
+
+
+def _natural_terminal(prepared: PreparedRun, candidate: CandidateResult) -> tuple[str, str]:
+    if candidate.exit_code == 0:
+        return "succeeded", "agent_exited"
+    exit_data = _read_control_json(prepared.control_dir / "exit.json")
+    if candidate.exit_code is not None or (exit_data and exit_data.get("signal") is not None):
+        return "failed", "agent_exited"
+    return "failed", "agent_lost"
+
+
+def monitor_run(
+    conn: sqlite3.Connection,
+    run_id: str,
+    adapter: AgentAdapter,
+    prepared: PreparedRun,
+    process_handle: AgentProcess,
+    *,
+    owner_id: str,
+    options: RunControlOptions,
+    runtime_dir: Path | None = None,
+) -> RunOutcome:
+    """监控本进程启动或恢复后附加的 Agent 进程。"""
+    lease = _require_owned_lease(conn, run_id, owner_id)
+    deadline = datetime.fromisoformat(lease.deadline_at) if lease.deadline_at else None
+    stream = _EventStream(conn, adapter, prepared, process_handle, runtime_dir)
+    stream.start()
+    next_heartbeat = time.monotonic()
+    cancel: CancelResult | None = None
+    target: str
+    exit_reason: str
+    try:
+        while True:
+            now = time.monotonic()
+            if now >= next_heartbeat:
+                lease = leases.heartbeat(
+                    conn, run_id, owner_id=owner_id, ttl_seconds=options.lease_ttl
+                )
+                next_heartbeat = now + options.heartbeat_interval
+            else:
+                lease = _require_owned_lease(conn, run_id, owner_id)
+
+            if lease.cancel_requested_at is not None:
+                reason = lease.cancel_reason or "cancel_requested"
+                cancel = process_handle.terminate_group(reason, grace_seconds=options.grace_seconds)
+                target, exit_reason = "cancelled", "cancel_requested"
+                break
+            if deadline is not None and _utc_now() >= deadline:
+                cancel = process_handle.terminate_group(
+                    "timeout", grace_seconds=options.grace_seconds
+                )
+                target, exit_reason = "timed_out", "timeout"
+                break
+            if process_handle.poll() is not None:
+                process_handle.wait()
+                target, exit_reason = "", ""
+                break
+            time.sleep(options.poll_interval)
+
+        if runs.get_run(conn, run_id).status == "running":
+            runs.transition_run(conn, run_id, "collecting")
+        stream.close()
+        candidate = collect_run(conn, run_id, adapter, prepared, runtime_dir=runtime_dir)
+        if not target:
+            target, exit_reason = _natural_terminal(prepared, candidate)
+        _record_candidate(conn, run_id, candidate)
+        runs.transition_run(conn, run_id, target, exit_reason=exit_reason)
+        return RunOutcome(run_id, target, exit_reason, candidate, cancel)
+    except BaseException:
+        stream.close(stop=True, suppress_errors=True)
+        raise
+
+
+def execute_run(
+    conn: sqlite3.Connection,
+    run_id: str,
+    adapter: AgentAdapter,
+    run_spec: RunSpec,
+    *,
+    policy: ExecutionPolicy,
+    profile: AgentProfile,
+    options: RunControlOptions | None = None,
+    owner_id: str | None = None,
+    runtime_dir: Path | None = None,
+    sandbox_root: Path | None = None,
+) -> RunOutcome:
+    """从 created 状态执行一个 Run，并在返回或异常退出时释放租约。"""
+    if runs.get_run(conn, run_id).status != "created":
+        raise AgentsCompareError("run_not_created", f"Run {run_id} 不处于 created 状态")
+    if options is None:
+        options = RunControlOptions(timeout_seconds=run_spec.timeout_seconds)
+    elif options.timeout_seconds is None:
+        options = RunControlOptions(
+            timeout_seconds=run_spec.timeout_seconds,
+            grace_seconds=options.grace_seconds,
+            heartbeat_interval=options.heartbeat_interval,
+            lease_ttl=options.lease_ttl,
+            poll_interval=options.poll_interval,
+        )
+    owner_id = owner_id or leases.new_owner_id()
+    leases.acquire_lease(conn, run_id, owner_id=owner_id, ttl_seconds=options.lease_ttl)
+    try:
+        runs.transition_run(conn, run_id, "preparing")
+        sandbox = prepare_run_sandbox(conn, run_id, root=sandbox_root)
+        prepared = adapter.prepare(run_spec, sandbox, policy, profile)
+        if isinstance(prepared, Unsupported):
+            raise AgentsCompareError(
+                "adapter_prepare_unsupported",
+                f"Adapter 不支持 Run 所需能力：{prepared.capability}",
+                {"capability": prepared.capability.value, "reason": prepared.reason},
+            )
+        _write_prepared(prepared)
+        started_wall = _utc_now()
+        deadline_at = (
+            None
+            if options.timeout_seconds is None
+            else _timestamp(started_wall + timedelta(seconds=options.timeout_seconds))
+        )
+        try:
+            process = adapter.start(prepared)
+        except Exception as exc:
+            if _read_control_json(prepared.control_dir / "exit.json") is None:
+                _write_exit(
+                    prepared,
+                    exit_code=None,
+                    signal_number=None,
+                    cancelled=False,
+                    cancel_reason=None,
+                    start_failed=True,
+                    start_error=str(exc),
+                )
+            candidate = collect_run(conn, run_id, adapter, prepared, runtime_dir=runtime_dir)
+            _record_candidate(conn, run_id, candidate)
+            runs.transition_run(conn, run_id, "failed", exit_reason="start_failed")
+            return RunOutcome(run_id, "failed", "start_failed", candidate, None)
+
+        try:
+            leases.record_agent_process(
+                conn,
+                run_id,
+                owner_id=owner_id,
+                agent_pid=process.pid,
+                agent_pgid=process.pgid,
+                control_dir=str(prepared.control_dir),
+                deadline_at=deadline_at,
+            )
+            runs.transition_run(conn, run_id, "running")
+        except BaseException:
+            process.terminate_group("run_lease_lost", grace_seconds=options.grace_seconds)
+            raise
+        outcome = monitor_run(
+            conn,
+            run_id,
+            adapter,
+            prepared,
+            process,
+            owner_id=owner_id,
+            options=options,
+            runtime_dir=runtime_dir,
+        )
+    except BaseException:
+        try:
+            leases.release_lease(conn, run_id, owner_id=owner_id)
+        except AgentsCompareError as exc:
+            if exc.code != "run_lease_lost":
+                raise
+        raise
+    else:
+        leases.release_lease(conn, run_id, owner_id=owner_id)
+        return outcome
+
+
+__all__ = [
+    "RunControlOptions",
+    "RunOutcome",
+    "collect_run",
+    "execute_run",
+    "load_prepared",
+    "monitor_run",
+]
