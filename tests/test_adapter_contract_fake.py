@@ -59,7 +59,7 @@ class TestFakeAdapterContract(AdapterContract):
         process = adapter.start(prepared)
         try:
             assert list(self.iter_events(adapter, process))
-            assert process.wait(timeout=5) == 0
+            assert process.wait(timeout=self.process_timeout) == 0
             self.check_supported_operations(adapter, prepared)
         finally:
             self.cleanup_process(adapter, process)
@@ -70,6 +70,22 @@ class TestFakeAdapterContract(AdapterContract):
         adapter = FakeAdapter(
             "success",
             unsupported={Capability.supports_usage_report: "契约测试禁用用量上报"},
+        )
+
+        self.check_unsupported_operations(adapter, sandbox)
+
+    @pytest.mark.plan("A-09-AC1")
+    @pytest.mark.plan("A-09-AC2")
+    def test_unsupported_prepare_requirements_rerun_operation_contract(self, sandbox):
+        adapter = FakeAdapter(
+            "success",
+            unsupported={
+                Capability.supports_model_selection: "契约测试禁用模型选择",
+                Capability.supports_plan_mode: "契约测试禁用计划模式",
+                Capability.supports_read_only_mode: "契约测试禁用只读模式",
+                Capability.supports_permission_policy: "契约测试禁用权限策略",
+                Capability.supports_clean_profile: "契约测试禁用独立配置",
+            },
         )
 
         self.check_unsupported_operations(adapter, sandbox)

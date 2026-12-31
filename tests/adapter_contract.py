@@ -131,7 +131,14 @@ def seed_run(conn) -> None:
 
 
 def assert_no_quality_fields(value: Any) -> None:
+    assert find_quality_fields(value) == []
     assert find_quality_fields(value.to_dict()) == []
+
+
+def assert_output_contract(value: Any, output_type: type[Any]) -> None:
+    assert type(value) is output_type
+    assert {field.name for field in fields(value)} == EXPECTED_OUTPUT_FIELDS[output_type]
+    assert_no_quality_fields(value)
 
 
 def read_file(path: Path) -> bytes | None:
@@ -139,6 +146,9 @@ def read_file(path: Path) -> bytes | None:
 
 
 class AdapterContract:
+    event_timeout = 5.0
+    process_timeout = 5.0
+
     @pytest.fixture(autouse=True)
     def isolated_git(self, tmp_path, monkeypatch):
         home = tmp_path / "home"
@@ -258,25 +268,22 @@ class AdapterContract:
         capabilities = adapter.capabilities()
         if capabilities.is_supported(Capability.supports_usage_report):
             usage = adapter.collect_usage(prepared)
-            assert isinstance(usage, UsageRecords)
-            assert_no_quality_fields(usage)
+            assert_output_contract(usage, UsageRecords)
             for record in usage.records:
-                assert isinstance(record, UsageRecord)
+                assert_output_contract(record, UsageRecord)
                 assert record.channel in capabilities.usage_channels
                 assert record.unit in capabilities.usage_units
-                assert_no_quality_fields(record)
         if capabilities.is_supported(Capability.supports_cost_report):
             cost = adapter.collect_cost(prepared)
-            assert isinstance(cost, AgentCostReport)
-            assert_no_quality_fields(cost)
+            assert_output_contract(cost, AgentCostReport)
         if capabilities.is_supported(Capability.supports_account_snapshot):
             snapshot = adapter.account_snapshot()
-            assert isinstance(snapshot, AccountSnapshot)
-            assert_no_quality_fields(snapshot)
+            assert_output_contract(snapshot, AccountSnapshot)
 
     def iter_events(
-        self, adapter: AgentAdapter, process: AgentProcess, timeout: float = 5.0
+        self, adapter: AgentAdapter, process: AgentProcess, timeout: float | None = None
     ) -> Iterator[RawEvent]:
+        timeout = self.event_timeout if timeout is None else timeout
         timed_out = threading.Event()
         watchdog_errors: list[Exception] = []
 
@@ -358,6 +365,7 @@ class AdapterContract:
         assert not (prepared.control_dir / "exit.json").exists()
 
     @pytest.mark.plan("A-09-AC1")
+    @pytest.mark.plan("A-09-AC3")
     def test_success_streams_recordable_events_and_collects_completed_result(
         self, make_adapter, expected_edits, sandbox, db, tmp_path
     ):
@@ -374,7 +382,7 @@ class AdapterContract:
                     assert_no_quality_fields(event)
                     recorder.record_raw_line(event.data, received_at=event.received_at)
                     events.append(event)
-            assert process.wait(timeout=5) == 0
+            assert process.wait(timeout=self.process_timeout) == 0
 
             assert events
             result = adapter.collect(prepared)
@@ -392,12 +400,13 @@ class AdapterContract:
             assert isinstance(result.startup_ms, int) and result.startup_ms >= 0
             for path, original in before.items():
                 assert read_file(sandbox.repo_dir / path) != original
-            assert_no_quality_fields(result)
+            assert_output_contract(result, CandidateResult)
             self.check_supported_operations(adapter, prepared)
         finally:
             self.cleanup_process(adapter, process)
 
     @pytest.mark.plan("A-09-AC1")
+    @pytest.mark.plan("A-09-AC3")
     def test_agent_error_collects_failed_result(self, make_adapter, sandbox):
         adapter = make_adapter("agent_error")
         prepared = self.prepare(adapter, sandbox)
@@ -405,18 +414,19 @@ class AdapterContract:
         try:
             for event in self.iter_events(adapter, process):
                 assert_no_quality_fields(event)
-            exit_code = process.wait(timeout=5)
+            exit_code = process.wait(timeout=self.process_timeout)
 
             assert exit_code is not None and exit_code != 0
             result = adapter.collect(prepared)
             assert result.delivery == "confirmed"
             assert result.native_status == "failed"
             assert result.exit_code == exit_code
-            assert_no_quality_fields(result)
+            assert_output_contract(result, CandidateResult)
         finally:
             self.cleanup_process(adapter, process)
 
     @pytest.mark.plan("A-09-AC1")
+    @pytest.mark.plan("A-09-AC3")
     def test_hang_cancel_preserves_edits_and_clears_process_group(
         self, make_adapter, expected_edits, sandbox
     ):
@@ -433,12 +443,11 @@ class AdapterContract:
 
             cancelled = adapter.cancel(process, "契约测试取消")
 
-            assert isinstance(cancelled, CancelResult)
-            assert_no_quality_fields(cancelled)
+            assert_output_contract(cancelled, CancelResult)
             result = adapter.collect(prepared)
             assert result.delivery == "confirmed"
             assert result.native_status == "interrupted"
-            assert_no_quality_fields(result)
+            assert_output_contract(result, CandidateResult)
             for path in expected_edits("hang"):
                 assert (sandbox.repo_dir / path).is_file()
             with pytest.raises(ProcessLookupError):
@@ -447,6 +456,7 @@ class AdapterContract:
             self.cleanup_process(adapter, process)
 
     @pytest.mark.plan("A-09-AC1")
+    @pytest.mark.plan("A-09-AC3")
     def test_start_failure_raises_stable_error_and_collects_not_sent(
         self, make_adapter, sandbox
     ):
@@ -460,9 +470,10 @@ class AdapterContract:
         result = adapter.collect(prepared)
         assert result.delivery == "not_sent"
         assert result.native_status == "failed"
-        assert_no_quality_fields(result)
+        assert_output_contract(result, CandidateResult)
 
     @pytest.mark.plan("A-09-AC1")
+    @pytest.mark.plan("A-09-AC3")
     def test_collect_without_exit_metadata_reports_unknown(self, make_adapter, sandbox):
         adapter = make_adapter("success_with_edit")
         prepared = self.prepare(adapter, sandbox)
@@ -470,14 +481,14 @@ class AdapterContract:
         try:
             for event in self.iter_events(adapter, process):
                 assert_no_quality_fields(event)
-            assert process.wait(timeout=5) == 0
+            assert process.wait(timeout=self.process_timeout) == 0
             (prepared.control_dir / "exit.json").unlink()
 
             result = adapter.collect(prepared)
 
             assert result.delivery == "confirmed"
             assert result.native_status == "unknown"
-            assert_no_quality_fields(result)
+            assert_output_contract(result, CandidateResult)
         finally:
             self.cleanup_process(adapter, process)
 
@@ -489,6 +500,7 @@ class AdapterContract:
 
         usage = UsageRecord("stream", "token", "input_tokens", 1, None, None, "contract-1")
         samples = (
+            usage,
             CandidateResult(
                 run_id=RUN_ID,
                 delivery="confirmed",
@@ -509,4 +521,4 @@ class AdapterContract:
             AccountSnapshot("2026-12-31T00:00:00.000+00:00", {"plan": "contract"}),
         )
         for sample in samples:
-            assert_no_quality_fields(sample)
+            assert_output_contract(sample, type(sample))
