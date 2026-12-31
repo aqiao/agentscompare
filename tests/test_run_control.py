@@ -813,6 +813,7 @@ def test_agent_exit_wins_stop_request_race(context, ending):
             process = super().start(prepared_run)
             process.wait(timeout=5)
             if ending == "cancel":
+                time.sleep(0.002)
                 leases.request_cancel(context.conn, RUN_ID, "late cancel")
             return StalePollProcess(process)
 
@@ -823,3 +824,134 @@ def test_agent_exit_wins_stop_request_race(context, ending):
     assert outcome.exit_reason == "agent_exited"
     assert outcome.cancel is None
     assert get_run(context.conn, RUN_ID).status == "succeeded"
+
+
+@pytest.mark.plan("A-10-AC2")
+def test_cancel_during_prepare_prevents_agent_start(context):
+    class CancelDuringPrepareAdapter(FakeAdapter):
+        def __init__(self):
+            super().__init__("success")
+            self.start_called = False
+
+        def prepare(self, run_spec, sandbox, policy, profile):
+            prepared = super().prepare(run_spec, sandbox, policy, profile)
+            leases.request_cancel(context.conn, RUN_ID, "cancel during prepare")
+            return prepared
+
+        def start(self, prepared_run):
+            self.start_called = True
+            return super().start(prepared_run)
+
+    adapter = CancelDuringPrepareAdapter()
+    outcome = execute(context, adapter)
+
+    assert not adapter.start_called
+    assert outcome.status == "cancelled"
+    assert outcome.exit_reason == "cancel_requested"
+    assert outcome.candidate.delivery == "not_sent"
+    assert outcome.candidate.native_status == "interrupted"
+    assert outcome.cancel is not None
+    assert outcome.cancel.reason == "cancel during prepare"
+    run = get_run(context.conn, RUN_ID)
+    assert run.status == "cancelled"
+    assert run.delivery == "not_sent"
+    lease = leases.get_lease(context.conn, RUN_ID)
+    assert lease.agent_pid is None
+    assert lease.released_at is not None
+    sandbox_path = Path(run.sandbox_path)
+    exit_data = json.loads((sandbox_path / "adapter" / "exit.json").read_text(encoding="utf-8"))
+    assert exit_data["cancelled"] is True
+    assert exit_data["start_failed"] is False
+    assert not (sandbox_path / "adapter" / "process.json").exists()
+    assert (context.runtime_dir / "runs" / RUN_ID / "changed-files.json").is_file()
+
+
+@pytest.mark.plan("A-10-AC2")
+def test_cancel_before_fast_agent_exit_wins_first_poll(context):
+    class CancelDuringStartAdapter(ShellAdapter):
+        def start(self, prepared_run):
+            process = super().start(prepared_run)
+            leases.request_cancel(context.conn, RUN_ID, "cancel during start")
+            assert process.wait(timeout=5) == 0
+            return process
+
+    outcome = execute(context, CancelDuringStartAdapter("sleep 0.1"))
+
+    assert outcome.status == "cancelled"
+    assert outcome.exit_reason == "cancel_requested"
+    assert outcome.candidate.native_status == "interrupted"
+    assert outcome.cancel is not None
+    assert outcome.cancel.reason == "cancel during start"
+    run = get_run(context.conn, RUN_ID)
+    assert run.status == "cancelled"
+    exit_path = Path(run.sandbox_path) / "adapter" / "exit.json"
+    exit_data = json.loads(exit_path.read_text(encoding="utf-8"))
+    assert exit_data["exit_code"] == 0
+    assert exit_data["cancelled"] is True
+    assert exit_data["cancel_reason"] == "cancel during start"
+    assert leases.get_lease(context.conn, RUN_ID).released_at is not None
+
+
+@pytest.mark.plan("A-10-AC1")
+def test_collection_compares_agent_commits_with_original_base(context):
+    command = (
+        "git config user.name 'Agent Test' && "
+        "git config user.email agent@example.invalid && "
+        "printf 'committed\\n' > committed.txt && "
+        "printf 'changed\\n' > tracked.txt && "
+        "git add committed.txt tracked.txt && "
+        "git commit -m 'agent commit'"
+    )
+    outcome = execute(context, ShellAdapter(command))
+
+    assert outcome.status == "succeeded"
+    run = get_run(context.conn, RUN_ID)
+    repo = Path(run.sandbox_path) / "repo"
+    assert git(repo, "rev-parse", "HEAD") != run.base_commit
+    changed = json.loads(
+        (context.runtime_dir / "runs" / RUN_ID / "changed-files.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert changed["base_commit"] == run.base_commit
+    assert {"path": "committed.txt", "status": "A"} in changed["files"]
+    assert {"path": "tracked.txt", "status": "M"} in changed["files"]
+
+
+@pytest.mark.plan("A-10-AC1")
+def test_collection_ignores_global_excludes_but_honors_sandbox_gitignore(
+    context, tmp_path, monkeypatch
+):
+    config_home = tmp_path / "xdg"
+    (config_home / "git").mkdir(parents=True)
+    (config_home / "git" / "ignore").write_text("*.log\n", encoding="utf-8")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_home))
+
+    outcome = execute(
+        context,
+        ShellAdapter("printf 'new\\n' > new.log; printf 'ignored\\n' > ignored.txt"),
+    )
+
+    assert outcome.status == "succeeded"
+    changed = json.loads(
+        (context.runtime_dir / "runs" / RUN_ID / "changed-files.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert {"path": "new.log", "status": "??"} in changed["files"]
+    assert "ignored.txt" not in {item["path"] for item in changed["files"]}
+
+
+@pytest.mark.plan("A-10-AC1")
+def test_stdout_lines_spanning_multiple_chunks_are_not_repeated(
+    tmp_path, monkeypatch
+):
+    first = b"x" * (3 * 64 * 1024 + 17)
+    second = b"y" * (64 * 1024 + 3)
+    path = tmp_path / "stdout.log"
+    path.write_bytes(first + b"\n" + second + b"\nlast")
+    monkeypatch.setattr(process_module, "_process_group_exists", lambda pgid: False)
+
+    lines = list(process_module._iter_stdout_file(path, 123, threading.Event()))
+
+    assert lines == [first, second, b"last"]

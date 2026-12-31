@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -156,7 +156,9 @@ def _prepare_git_metadata(prepared: PreparedRun, directory: Path) -> Path:
     metadata = directory / "git-dir"
     metadata.mkdir(mode=0o700)
     try:
-        (metadata / "HEAD").write_bytes((source / "HEAD").read_bytes())
+        (metadata / "HEAD").write_text(
+            f"{prepared.sandbox.base_commit}\n", encoding="ascii"
+        )
         for name in ("index", "packed-refs"):
             if (source / name).is_file():
                 shutil.copyfile(source / name, metadata / name)
@@ -168,7 +170,9 @@ def _prepare_git_metadata(prepared: PreparedRun, directory: Path) -> Path:
             "\tfilemode = true\n"
             "\tbare = false\n"
             "\tfsmonitor = false\n"
-            "\thooksPath = /dev/null\n",
+            "\thooksPath = /dev/null\n"
+            "\texcludesFile = /dev/null\n"
+            "\tattributesFile = /dev/null\n",
             encoding="utf-8",
         )
     except OSError as exc:
@@ -209,6 +213,10 @@ def _git_changed_files(prepared: PreparedRun) -> dict[str, Any]:
                     "core.fsmonitor=false",
                     "-c",
                     "core.hooksPath=/dev/null",
+                    "-c",
+                    "core.excludesFile=/dev/null",
+                    "-c",
+                    "core.attributesFile=/dev/null",
                     "status",
                     "--porcelain=v1",
                     "-z",
@@ -549,6 +557,29 @@ def _natural_terminal(prepared: PreparedRun, candidate: CandidateResult) -> tupl
     return "failed", "agent_lost"
 
 
+def _agent_exited_before(prepared: PreparedRun, requested_at: str) -> bool:
+    exit_data = _read_control_json(prepared.control_dir / "exit.json")
+    if exit_data is None or exit_data.get("ended_at") is None:
+        return False
+    return datetime.fromisoformat(exit_data["ended_at"]) < datetime.fromisoformat(requested_at)
+
+
+def _mark_exit_cancelled(prepared: PreparedRun, reason: str) -> None:
+    path = prepared.control_dir / "exit.json"
+    exit_data = _read_control_json(path)
+    if exit_data is None:
+        _write_exit(
+            prepared,
+            exit_code=None,
+            signal_number=None,
+            cancelled=True,
+            cancel_reason=reason,
+        )
+        return
+    exit_data.update({"cancelled": True, "cancel_reason": reason})
+    _write_control_json(path, exit_data)
+
+
 def _process_group_exists(pgid: int) -> bool:
     try:
         os.killpg(pgid, 0)
@@ -590,20 +621,33 @@ def monitor_run(
             lease = heartbeat.lease(conn)
             if process_handle.poll() is not None:
                 process_handle.wait()
-                if _process_group_exists(process_handle.pgid):
-                    process_handle.terminate_group(
-                        "agent_group_remaining", grace_seconds=options.grace_seconds
+                requested_at = lease.cancel_requested_at
+                if requested_at is not None and not _agent_exited_before(prepared, requested_at):
+                    reason = lease.cancel_reason or "cancel_requested"
+                    cancel = process_handle.terminate_group(
+                        reason, grace_seconds=options.grace_seconds
                     )
-                target, exit_reason = "", ""
+                    _mark_exit_cancelled(prepared, reason)
+                    target, exit_reason = "cancelled", "cancel_requested"
+                else:
+                    if _process_group_exists(process_handle.pgid):
+                        process_handle.terminate_group(
+                            "agent_group_remaining", grace_seconds=options.grace_seconds
+                        )
+                    target, exit_reason = "", ""
                 break
             if lease.cancel_requested_at is not None:
                 reason = lease.cancel_reason or "cancel_requested"
                 cancel_result = process_handle.terminate_group(
                     reason, grace_seconds=options.grace_seconds
                 )
-                if cancel_result.already_exited:
+                if cancel_result.already_exited and _agent_exited_before(
+                    prepared, lease.cancel_requested_at
+                ):
                     target, exit_reason = "", ""
                 else:
+                    if cancel_result.already_exited:
+                        _mark_exit_cancelled(prepared, reason)
                     cancel = cancel_result
                     target, exit_reason = "cancelled", "cancel_requested"
                 break
@@ -700,6 +744,44 @@ def _fail_preparing(
     runs.transition_run(conn, run_id, "failed", exit_reason="start_failed")
 
 
+def _cancel_preparing(
+    conn: sqlite3.Connection,
+    run_id: str,
+    adapter: AgentAdapter,
+    prepared: PreparedRun,
+    lease: leases.LeaseRecord,
+    heartbeat: _LeaseHeartbeat,
+    runtime_dir: Path | None,
+) -> RunOutcome:
+    requested_at = lease.cancel_requested_at
+    assert requested_at is not None
+    reason = lease.cancel_reason or "cancel_requested"
+    _write_exit(
+        prepared,
+        exit_code=None,
+        signal_number=None,
+        cancelled=True,
+        cancel_reason=reason,
+    )
+    candidate, collection_error = _collect_with_fallback(
+        conn, run_id, adapter, prepared, runtime_dir=runtime_dir
+    )
+    candidate = replace(candidate, delivery="not_sent")
+    heartbeat.check()
+    _record_candidate(conn, run_id, candidate)
+    runs.transition_run(conn, run_id, "cancelled", exit_reason="cancel_requested")
+    if collection_error is not None:
+        raise collection_error
+    cancel = CancelResult(
+        reason=reason,
+        requested_at=requested_at,
+        signal_sent=None,
+        already_exited=True,
+        exit_code=None,
+    )
+    return RunOutcome(run_id, "cancelled", "cancel_requested", candidate, cancel)
+
+
 def execute_run(
     conn: sqlite3.Connection,
     run_id: str,
@@ -771,57 +853,64 @@ def execute_run(
             if options.timeout_seconds is None
             else _timestamp(started_wall + timedelta(seconds=options.timeout_seconds))
         )
-        heartbeat.lease(conn)
-        try:
-            process = adapter.start(prepared)
-        except Exception as exc:
-            heartbeat.check()
-            if _read_control_json(prepared.control_dir / "exit.json") is None:
-                _write_exit(
-                    prepared,
-                    exit_code=None,
-                    signal_number=None,
-                    cancelled=False,
-                    cancel_reason=None,
-                    start_failed=True,
-                    start_error=str(exc),
-                )
-            candidate, collection_error = _collect_with_fallback(
-                conn, run_id, adapter, prepared, runtime_dir=runtime_dir
+        lease = heartbeat.lease(conn)
+        process: AgentProcess | None = None
+        if lease.cancel_requested_at is not None:
+            outcome = _cancel_preparing(
+                conn, run_id, adapter, prepared, lease, heartbeat, runtime_dir
             )
-            heartbeat.check()
-            _record_candidate(conn, run_id, candidate)
-            runs.transition_run(conn, run_id, "failed", exit_reason="start_failed")
-            if collection_error is not None:
-                raise collection_error from exc
-            return RunOutcome(run_id, "failed", "start_failed", candidate, None)
+        else:
+            try:
+                process = adapter.start(prepared)
+            except Exception as exc:
+                heartbeat.check()
+                if _read_control_json(prepared.control_dir / "exit.json") is None:
+                    _write_exit(
+                        prepared,
+                        exit_code=None,
+                        signal_number=None,
+                        cancelled=False,
+                        cancel_reason=None,
+                        start_failed=True,
+                        start_error=str(exc),
+                    )
+                candidate, collection_error = _collect_with_fallback(
+                    conn, run_id, adapter, prepared, runtime_dir=runtime_dir
+                )
+                heartbeat.check()
+                _record_candidate(conn, run_id, candidate)
+                runs.transition_run(conn, run_id, "failed", exit_reason="start_failed")
+                if collection_error is not None:
+                    raise collection_error from exc
+                outcome = RunOutcome(run_id, "failed", "start_failed", candidate, None)
 
-        try:
-            heartbeat.lease(conn)
-            leases.record_agent_process(
+        if process is not None:
+            try:
+                heartbeat.lease(conn)
+                leases.record_agent_process(
+                    conn,
+                    run_id,
+                    owner_id=owner_id,
+                    agent_pid=process.pid,
+                    agent_pgid=process.pgid,
+                    control_dir=str(prepared.control_dir),
+                    deadline_at=deadline_at,
+                )
+                runs.transition_run(conn, run_id, "running")
+            except BaseException:
+                process.terminate_group("run_lease_lost", grace_seconds=options.grace_seconds)
+                raise
+            outcome = monitor_run(
                 conn,
                 run_id,
+                adapter,
+                prepared,
+                process,
                 owner_id=owner_id,
-                agent_pid=process.pid,
-                agent_pgid=process.pgid,
-                control_dir=str(prepared.control_dir),
-                deadline_at=deadline_at,
+                options=options,
+                runtime_dir=runtime_dir,
+                _heartbeat=heartbeat,
             )
-            runs.transition_run(conn, run_id, "running")
-        except BaseException:
-            process.terminate_group("run_lease_lost", grace_seconds=options.grace_seconds)
-            raise
-        outcome = monitor_run(
-            conn,
-            run_id,
-            adapter,
-            prepared,
-            process,
-            owner_id=owner_id,
-            options=options,
-            runtime_dir=runtime_dir,
-            _heartbeat=heartbeat,
-        )
     except BaseException:
         heartbeat.stop()
         try:

@@ -112,23 +112,30 @@ def _iter_stdout_file(
         return
     with stream:
         stream.seek(initial_offset)
-        pending = b""
+        pending = bytearray()
         while not stop.is_set():
             if leader_poll is not None:
                 leader_poll()
             group_exists = _process_group_exists(pgid)
             chunk = stream.read(64 * 1024)
             if chunk:
-                pending += chunk
-                *lines, pending = pending.split(b"\n")
-                yield from lines
+                start = 0
+                while True:
+                    end = chunk.find(b"\n", start)
+                    if end < 0:
+                        break
+                    pending.extend(chunk[start:end])
+                    yield bytes(pending)
+                    pending.clear()
+                    start = end + 1
+                pending.extend(chunk[start:])
                 continue
             if group_exists:
                 stop.wait(0.05)
                 continue
             break
         if pending and not stop.is_set():
-            yield pending
+            yield bytes(pending)
 
 
 class _ProcessGroupProcess:
