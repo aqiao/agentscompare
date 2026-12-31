@@ -218,6 +218,8 @@ def test_clone_contains_only_baseline_history(repo_history, sandbox_root):
 
     sandbox = create_sandbox(repo_history.path, repo_history.base)
 
+    assert (sandbox.repo_dir / "tracked.txt").read_text(encoding="utf-8") == "baseline\n"
+    assert git(sandbox.repo_dir, "status", "--porcelain") == ""
     assert git(sandbox.repo_dir, "branch", "-a").splitlines() == ["* main"]
     assert git(sandbox.repo_dir, "tag") == ""
     assert git(sandbox.repo_dir, "log", "--all", "--format=%H").splitlines() == expected
@@ -256,6 +258,7 @@ def test_remove_rejects_unsafe_targets_and_preserves_external_data(
         outside,
         sandbox_root,
         workspace,
+        repo_history.path,
         external_link,
         sandbox_link,
         invalid_name,
@@ -271,6 +274,7 @@ def test_remove_rejects_unsafe_targets_and_preserves_external_data(
     assert outside_file.read_text(encoding="utf-8") == "keep\n"
     assert (invalid_name / "keep.txt").exists()
     assert (missing_metadata / "keep.txt").exists()
+    assert (repo_history.path / "tracked.txt").read_text(encoding="utf-8") == "baseline\n"
     assert retained.path.exists()
 
     internal_link = removable.path / "external-link"
@@ -291,6 +295,8 @@ def test_sandbox_changes_do_not_touch_source_worktree(repo_history, sandbox_root
 
     before = source_state()
     sandbox = create_sandbox(repo_history.path, repo_history.base)
+    assert (sandbox.repo_dir / "tracked.txt").read_text(encoding="utf-8") == "baseline\n"
+    assert git(sandbox.repo_dir, "status", "--porcelain") == ""
     (sandbox.repo_dir / "tracked.txt").write_text("changed in sandbox\n", encoding="utf-8")
     (sandbox.repo_dir / "new.txt").write_text("new in sandbox\n", encoding="utf-8")
     git(sandbox.repo_dir, "add", "tracked.txt", "new.txt")
@@ -433,16 +439,58 @@ def test_load_rejects_invalid_metadata_without_modifying_it(repo_history, sandbo
     assert metadata.read_text(encoding="utf-8") == "not json\n"
 
 
-def test_read_only_directories_are_removed(repo_history, sandbox_root):
+@pytest.mark.parametrize("mode", [0o000, 0o200, 0o300, 0o500, 0o600])
+def test_restricted_directories_are_removed(repo_history, sandbox_root, mode):
     sandbox = create_sandbox(repo_history.path, repo_history.base)
-    read_only = sandbox.path / "read-only"
-    read_only.mkdir()
-    (read_only / "file.txt").write_text("content\n", encoding="utf-8")
-    read_only.chmod(0o500)
+    restricted = sandbox.path / "restricted"
+    restricted.mkdir()
+    (restricted / "file.txt").write_text("content\n", encoding="utf-8")
+    restricted.chmod(mode)
 
     remove_sandbox(sandbox.path)
 
     assert not sandbox.path.exists()
+
+
+def test_failed_removal_preserves_metadata_for_retry(
+    repo_history, sandbox_root, monkeypatch
+):
+    sandbox = create_sandbox(repo_history.path, repo_history.base)
+    metadata = sandbox.path / "sandbox.json"
+    original_rmtree = sandbox_module.shutil.rmtree
+
+    def fail_once(path):
+        monkeypatch.setattr(sandbox_module.shutil, "rmtree", original_rmtree)
+        raise OSError(f"模拟删除失败：{path}")
+
+    monkeypatch.setattr(sandbox_module.shutil, "rmtree", fail_once)
+    with pytest.raises(OSError, match="模拟删除失败"):
+        remove_sandbox(sandbox.path)
+
+    assert metadata.is_file()
+    assert load_sandbox(sandbox.path) == sandbox
+    remove_sandbox(sandbox.path)
+    assert not sandbox.path.exists()
+
+
+def test_global_hooks_are_disabled_during_clone(
+    repo_history, sandbox_root, monkeypatch, tmp_path
+):
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    marker = tmp_path / "post-checkout-ran"
+    hook = hooks / "post-checkout"
+    hook.write_text(
+        "#!/bin/sh\nprintf 'ran\\n' > \"$POST_CHECKOUT_MARKER\"\n", encoding="utf-8"
+    )
+    hook.chmod(0o755)
+    monkeypatch.setenv("POST_CHECKOUT_MARKER", str(marker))
+    git(repo_history.path, "config", "--global", "core.hooksPath", str(hooks))
+
+    sandbox = create_sandbox(repo_history.path, repo_history.base)
+
+    assert not marker.exists()
+    assert (sandbox.repo_dir / "tracked.txt").read_text(encoding="utf-8") == "baseline\n"
 
 
 def test_git_environment_does_not_interfere_with_clone(

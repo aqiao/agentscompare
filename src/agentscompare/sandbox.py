@@ -99,7 +99,7 @@ def _resolve_base_commit(source_repo: Path, base_commit: str) -> str:
 
 
 def _clone_git(repo: Path, operation: str, *args: str) -> None:
-    result = _git(repo, *args)
+    result = _git(repo, "-c", "core.hooksPath=/dev/null", *args)
     if result.returncode != 0:
         reason = result.stderr.strip() or f"git {operation} 执行失败"
         raise AgentsCompareError(
@@ -335,18 +335,29 @@ def remove_sandbox(path: Path, *, root: Path | None = None) -> None:
 
 
 def _rmtree(sandbox_path: Path) -> None:
-    def chmod_and_retry(function, target, exc_info) -> None:
-        target_path = Path(target)
-        if target_path.is_symlink() or not _is_within(target_path, sandbox_path):
-            raise exc_info[1]
-        parent = target_path.parent
-        if _is_within(parent, sandbox_path) and not parent.is_symlink():
-            os.chmod(parent, stat.S_IRWXU, follow_symlinks=False)
-        if target_path.exists():
-            os.chmod(target_path, stat.S_IRWXU, follow_symlinks=False)
-        function(target_path)
+    _make_directories_removable(sandbox_path, sandbox_path)
+    metadata = sandbox_path / "sandbox.json"
+    for child in sandbox_path.iterdir():
+        if child == metadata:
+            continue
+        if not child.is_symlink() and child.is_dir():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
+    metadata.unlink(missing_ok=True)
+    sandbox_path.rmdir()
 
-    shutil.rmtree(sandbox_path, onerror=chmod_and_retry)
+
+def _make_directories_removable(directory: Path, sandbox_path: Path) -> None:
+    if directory.is_symlink() or not _is_within(directory, sandbox_path):
+        raise OSError(f"拒绝调整沙箱外或符号链接目录的权限：{directory}")
+    os.chmod(directory, stat.S_IRWXU, follow_symlinks=False)
+    with os.scandir(directory) as entries:
+        children = [
+            Path(entry.path) for entry in entries if entry.is_dir(follow_symlinks=False)
+        ]
+    for child in children:
+        _make_directories_removable(child, sandbox_path)
 
 
 def _is_within(path: Path, base: Path) -> bool:
