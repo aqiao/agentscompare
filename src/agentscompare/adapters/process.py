@@ -114,15 +114,16 @@ def _iter_stdout_file(
         stream.seek(initial_offset)
         pending = b""
         while not stop.is_set():
+            if leader_poll is not None:
+                leader_poll()
+            group_exists = _process_group_exists(pgid)
             chunk = stream.read(64 * 1024)
             if chunk:
                 pending += chunk
                 *lines, pending = pending.split(b"\n")
                 yield from lines
                 continue
-            if leader_poll is not None:
-                leader_poll()
-            if _process_group_exists(pgid):
+            if group_exists:
                 stop.wait(0.05)
                 continue
             break
@@ -355,6 +356,9 @@ class AttachedAgentProcess(_ProcessGroupProcess):
 
     def _record_exit(self) -> None:
         if self._exit_written or _process_group_exists(self.pgid):
+            return
+        if (self.prepared.control_dir / "exit.json").exists():
+            self._exit_written = True
             return
         _write_exit(
             self.prepared,

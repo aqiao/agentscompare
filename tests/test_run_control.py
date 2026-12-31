@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from agentscompare import leases
+from agentscompare.adapters import process as process_module
 from agentscompare.adapters.fake import FakeAdapter
 from agentscompare.adapters.process import AttachedAgentProcess
 from agentscompare.adapters.spi import (
@@ -405,7 +406,7 @@ def test_lease_loss_stops_monitor_without_advancing_run(context, monkeypatch):
     def lose_lease(conn, run_id, **kwargs):
         nonlocal calls
         calls += 1
-        if calls == 2:
+        if get_run(conn, run_id).status == "running":
             conn.execute(
                 "UPDATE run_lease SET owner_id = 'other-owner' WHERE run_id = ?", (run_id,)
             )
@@ -603,3 +604,222 @@ def test_event_error_is_raised_only_after_collection_and_terminal_state(context)
     assert run.exit_reason == "agent_exited"
     assert leases.get_lease(context.conn, RUN_ID).released_at is not None
     assert (context.runtime_dir / "runs" / RUN_ID / "changed-files.json").is_file()
+
+
+@pytest.mark.plan("A-10-AC1")
+def test_stdout_tail_written_during_exit_check_is_yielded(tmp_path, monkeypatch):
+    path = tmp_path / "stdout.log"
+    path.write_bytes(b"a\n")
+    checks = 0
+
+    def group_exists(pgid):
+        nonlocal checks
+        checks += 1
+        if checks == 2:
+            with path.open("ab") as stream:
+                stream.write(b"final-result\n")
+            return False
+        return checks == 1
+
+    monkeypatch.setattr(process_module, "_process_group_exists", group_exists)
+
+    lines = list(process_module._iter_stdout_file(path, 123, threading.Event()))
+
+    assert lines == [b"a", b"final-result"]
+
+
+@pytest.mark.plan("A-10-AC2")
+def test_attached_process_preserves_existing_exit_record(context):
+    sandbox = prepare_run_sandbox(context.conn, RUN_ID, root=context.sandbox_root)
+    adapter = FakeAdapter("success")
+    prepared = adapter.prepare(context.spec, sandbox, ExecutionPolicy(), AgentProfile("clean"))
+    assert isinstance(prepared, PreparedRun)
+    process = subprocess.Popen(
+        ["sh", "-c", "exit 0"],
+        cwd=prepared.cwd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    assert process.wait(timeout=5) == 0
+    exit_path = prepared.control_dir / "exit.json"
+    original = {
+        "exit_code": 0,
+        "signal": None,
+        "ended_at": "2026-12-31T00:00:00.000+00:00",
+        "cancelled": False,
+        "cancel_reason": None,
+        "start_failed": False,
+        "start_error": None,
+    }
+    exit_path.write_text(json.dumps(original), encoding="utf-8")
+    attached = AttachedAgentProcess(
+        prepared, process.pid, process.pid, datetime.now(UTC).isoformat(timespec="milliseconds")
+    )
+
+    assert attached.poll() == 0
+
+    assert json.loads(exit_path.read_text(encoding="utf-8")) == original
+
+
+@pytest.mark.plan("A-10-AC1")
+def test_collection_failure_still_marks_timeout_and_releases_lease(context):
+    with pytest.raises(AgentsCompareError) as error:
+        execute(
+            context,
+            ShellAdapter("rm -rf .git; sleep 60"),
+            options(timeout_seconds=0.2),
+        )
+
+    assert error.value.code == "changed_files_failed"
+    run = get_run(context.conn, RUN_ID)
+    assert run.status == "timed_out"
+    assert run.exit_reason == "timeout"
+    assert run.delivery == "confirmed"
+    assert run.native_status == "interrupted"
+    lease = leases.get_lease(context.conn, RUN_ID)
+    assert lease is not None and lease.released_at is not None
+    names = {
+        row["path"]
+        for row in context.conn.execute("SELECT path FROM artifact WHERE run_id = ?", (RUN_ID,))
+    }
+    assert {
+        f"runs/{RUN_ID}/stdout.log",
+        f"runs/{RUN_ID}/stderr.log",
+        f"runs/{RUN_ID}/process.json",
+        f"runs/{RUN_ID}/exit.json",
+    } <= names
+    assert f"runs/{RUN_ID}/changed-files.json" not in names
+
+
+@pytest.mark.plan("A-10-AC1")
+def test_start_failure_collection_error_still_marks_failed(context, monkeypatch):
+    def fail_changed_files(prepared):
+        raise AgentsCompareError("changed_files_failed", "test collection failure")
+
+    monkeypatch.setattr("agentscompare.run_control._git_changed_files", fail_changed_files)
+
+    with pytest.raises(AgentsCompareError) as error:
+        execute(context, FakeAdapter("start_failure"))
+
+    assert error.value.code == "changed_files_failed"
+    run = get_run(context.conn, RUN_ID)
+    assert run.status == "failed"
+    assert run.exit_reason == "start_failed"
+    assert run.delivery == "not_sent"
+    assert run.native_status == "failed"
+    assert leases.get_lease(context.conn, RUN_ID).released_at is not None
+    assert (context.runtime_dir / "runs" / RUN_ID / "stderr.log").is_file()
+    assert (context.runtime_dir / "runs" / RUN_ID / "exit.json").is_file()
+
+
+@pytest.mark.plan("A-10-AC1")
+def test_heartbeat_covers_slow_adapter_prepare(context):
+    class SlowPrepareAdapter(FakeAdapter):
+        def prepare(self, run_spec, sandbox, policy, profile):
+            time.sleep(0.25)
+            lease = leases.get_lease(context.conn, RUN_ID)
+            assert lease is not None and not leases.is_lease_stale(lease)
+            return super().prepare(run_spec, sandbox, policy, profile)
+
+    outcome = execute(
+        context,
+        SlowPrepareAdapter("success"),
+        options(lease_ttl=0.08, heartbeat_interval=0.01),
+    )
+
+    assert outcome.status == "succeeded"
+    lease = leases.get_lease(context.conn, RUN_ID)
+    assert lease is not None and lease.released_at is not None
+    assert datetime.fromisoformat(lease.heartbeat_at) > datetime.fromisoformat(lease.acquired_at)
+
+
+@pytest.mark.plan("A-10-AC1")
+def test_heartbeat_covers_slow_adapter_collection(context):
+    class SlowCollectAdapter(FakeAdapter):
+        def collect(self, prepared_run):
+            time.sleep(0.25)
+            lease = leases.get_lease(context.conn, RUN_ID)
+            assert lease is not None and not leases.is_lease_stale(lease)
+            return super().collect(prepared_run)
+
+    outcome = execute(
+        context,
+        SlowCollectAdapter("success"),
+        options(lease_ttl=0.08, heartbeat_interval=0.01),
+    )
+
+    assert outcome.status == "succeeded"
+    lease = leases.get_lease(context.conn, RUN_ID)
+    assert lease is not None and lease.released_at is not None
+
+
+@pytest.mark.plan("A-10-AC1")
+def test_collection_does_not_run_nested_repository_filters(context, tmp_path):
+    marker = tmp_path / "nested-filter-executed"
+
+    class NestedRepositoryAdapter(ShellAdapter):
+        def prepare(self, run_spec, sandbox, policy, profile):
+            prepared = super().prepare(run_spec, sandbox, policy, profile)
+            assert isinstance(prepared, PreparedRun)
+            repo = prepared.sandbox.repo_dir
+            nested = repo / "nested"
+            subprocess.run(
+                ["git", "init", "-b", "main", str(nested)], check=True, capture_output=True
+            )
+            git(nested, "config", "user.name", "Nested Repository")
+            git(nested, "config", "user.email", "nested@example.invalid")
+            (nested / "tracked.txt").write_text("baseline\n", encoding="utf-8")
+            git(nested, "add", ".")
+            git(nested, "commit", "-m", "nested baseline")
+            git(repo, "add", "nested")
+            script = nested / "collector-filter.sh"
+            script.write_text(
+                "#!/bin/sh\ncat >/dev/null\ntouch " + shlex.quote(str(marker)) + "\n",
+                encoding="utf-8",
+            )
+            script.chmod(0o700)
+            git(nested, "config", "filter.control.clean", str(script))
+            (nested / ".gitattributes").write_text("tracked.txt filter=control\n", encoding="utf-8")
+            (nested / "tracked.txt").write_text("changed\n", encoding="utf-8")
+            return prepared
+
+    outcome = execute(context, NestedRepositoryAdapter("exit 0"))
+
+    assert outcome.status == "succeeded"
+    assert not marker.exists()
+
+
+@pytest.mark.plan("A-10-AC1")
+@pytest.mark.parametrize("ending", ["cancel", "deadline"])
+def test_agent_exit_wins_stop_request_race(context, ending):
+    class StalePollProcess:
+        def __init__(self, process):
+            self._process = process
+            self._first_poll = True
+
+        def __getattr__(self, name):
+            return getattr(self._process, name)
+
+        def poll(self):
+            if self._first_poll:
+                self._first_poll = False
+                return None
+            return self._process.poll()
+
+    class AlreadyExitedAdapter(FakeAdapter):
+        def start(self, prepared_run):
+            process = super().start(prepared_run)
+            process.wait(timeout=5)
+            if ending == "cancel":
+                leases.request_cancel(context.conn, RUN_ID, "late cancel")
+            return StalePollProcess(process)
+
+    control_options = options(timeout_seconds=0.0 if ending == "deadline" else 5.0)
+    outcome = execute(context, AlreadyExitedAdapter("success"), control_options)
+
+    assert outcome.status == "succeeded"
+    assert outcome.exit_reason == "agent_exited"
+    assert outcome.cancel is None
+    assert get_run(context.conn, RUN_ID).status == "succeeded"

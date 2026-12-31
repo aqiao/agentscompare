@@ -21,6 +21,7 @@ from agentscompare.adapters.process import (
     _read_control_json,
     _write_control_json,
     _write_exit,
+    collect_from_control_dir,
 )
 from agentscompare.adapters.spi import (
     AgentAdapter,
@@ -212,6 +213,7 @@ def _git_changed_files(prepared: PreparedRun) -> dict[str, Any]:
                     "--porcelain=v1",
                     "-z",
                     "--untracked-files=all",
+                    "--ignore-submodules=dirty",
                 ],
                 capture_output=True,
                 check=False,
@@ -308,16 +310,41 @@ def collect_run(
 ) -> CandidateResult:
     """回收控制日志和工作区清单；重复调用不会重复登记相同产物。"""
     _collect_control_artifacts(conn, run_id, prepared.control_dir, runtime_dir=runtime_dir)
-    changed = json.dumps(_git_changed_files(prepared), ensure_ascii=True, indent=2) + "\n"
-    _store_artifact(
-        conn,
-        run_id,
-        "changed-files.json",
-        changed.encode("utf-8"),
-        "result",
-        runtime_dir,
-    )
-    return adapter.collect(prepared)
+    changed_error: Exception | None = None
+    try:
+        changed = json.dumps(_git_changed_files(prepared), ensure_ascii=True, indent=2) + "\n"
+        _store_artifact(
+            conn,
+            run_id,
+            "changed-files.json",
+            changed.encode("utf-8"),
+            "result",
+            runtime_dir,
+        )
+    except Exception as exc:
+        changed_error = exc
+    candidate = adapter.collect(prepared)
+    if changed_error is not None:
+        raise changed_error
+    return candidate
+
+
+def _collect_with_fallback(
+    conn: sqlite3.Connection,
+    run_id: str,
+    adapter: AgentAdapter,
+    prepared: PreparedRun,
+    *,
+    runtime_dir: Path | None,
+) -> tuple[CandidateResult, Exception | None]:
+    try:
+        return collect_run(conn, run_id, adapter, prepared, runtime_dir=runtime_dir), None
+    except Exception as collection_error:
+        try:
+            candidate = adapter.collect(prepared)
+        except Exception:
+            candidate = collect_from_control_dir(prepared)
+        return candidate, collection_error
 
 
 class _EventStream:
@@ -441,6 +468,67 @@ def _require_owned_lease(
     return lease
 
 
+class _LeaseHeartbeat:
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        run_id: str,
+        *,
+        owner_id: str,
+        options: RunControlOptions,
+    ) -> None:
+        database = conn.execute("PRAGMA database_list").fetchone()[2]
+        if not database:
+            raise AgentsCompareError("run_database_required", "Run 监督需要文件型 SQLite 数据库")
+        self._database = Path(database)
+        self._run_id = run_id
+        self._owner_id = owner_id
+        self._options = options
+        self._error: BaseException | None = None
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(
+            target=self._record,
+            name=f"run-heartbeat-{run_id}",
+            daemon=True,
+        )
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def _record(self) -> None:
+        conn = connect(self._database)
+        try:
+            while not self._stop.wait(self._options.heartbeat_interval):
+                try:
+                    leases.heartbeat(
+                        conn,
+                        self._run_id,
+                        owner_id=self._owner_id,
+                        ttl_seconds=self._options.lease_ttl,
+                    )
+                except BaseException as exc:
+                    with self._lock:
+                        self._error = exc
+                    return
+        finally:
+            conn.close()
+
+    def check(self) -> None:
+        with self._lock:
+            error = self._error
+        if error is not None:
+            raise error
+
+    def lease(self, conn: sqlite3.Connection) -> leases.LeaseRecord:
+        self.check()
+        return _require_owned_lease(conn, self._run_id, self._owner_id)
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join()
+
+
 def _record_candidate(conn: sqlite3.Connection, run_id: str, candidate: CandidateResult) -> None:
     if candidate.agent_session_id is not None:
         runs.update_run_runtime(conn, run_id, agent_session_id=candidate.agent_session_id)
@@ -481,42 +569,25 @@ def monitor_run(
     owner_id: str,
     options: RunControlOptions,
     runtime_dir: Path | None = None,
+    _heartbeat: _LeaseHeartbeat | None = None,
 ) -> RunOutcome:
     """监控本进程启动或恢复后附加的 Agent 进程。"""
     lease = _require_owned_lease(conn, run_id, owner_id)
     deadline = datetime.fromisoformat(lease.deadline_at) if lease.deadline_at else None
     stream = _EventStream(conn, adapter, prepared, process_handle, runtime_dir)
+    heartbeat = _heartbeat
+    owns_heartbeat = heartbeat is None
+    if heartbeat is None:
+        heartbeat = _LeaseHeartbeat(conn, run_id, owner_id=owner_id, options=options)
+        heartbeat.start()
     stream.start()
-    next_heartbeat = time.monotonic()
-
-    def heartbeat() -> None:
-        nonlocal lease, next_heartbeat
-        lease = leases.heartbeat(
-            conn, run_id, owner_id=owner_id, ttl_seconds=options.lease_ttl
-        )
-        next_heartbeat = time.monotonic() + options.heartbeat_interval
 
     cancel: CancelResult | None = None
     target: str
     exit_reason: str
     try:
         while True:
-            if time.monotonic() >= next_heartbeat:
-                heartbeat()
-            else:
-                lease = _require_owned_lease(conn, run_id, owner_id)
-
-            if lease.cancel_requested_at is not None:
-                reason = lease.cancel_reason or "cancel_requested"
-                cancel = process_handle.terminate_group(reason, grace_seconds=options.grace_seconds)
-                target, exit_reason = "cancelled", "cancel_requested"
-                break
-            if deadline is not None and _utc_now() >= deadline:
-                cancel = process_handle.terminate_group(
-                    "timeout", grace_seconds=options.grace_seconds
-                )
-                target, exit_reason = "timed_out", "timeout"
-                break
+            lease = heartbeat.lease(conn)
             if process_handle.poll() is not None:
                 process_handle.wait()
                 if _process_group_exists(process_handle.pgid):
@@ -525,20 +596,47 @@ def monitor_run(
                     )
                 target, exit_reason = "", ""
                 break
+            if lease.cancel_requested_at is not None:
+                reason = lease.cancel_reason or "cancel_requested"
+                cancel_result = process_handle.terminate_group(
+                    reason, grace_seconds=options.grace_seconds
+                )
+                if cancel_result.already_exited:
+                    target, exit_reason = "", ""
+                else:
+                    cancel = cancel_result
+                    target, exit_reason = "cancelled", "cancel_requested"
+                break
+            if deadline is not None and _utc_now() >= deadline:
+                cancel_result = process_handle.terminate_group(
+                    "timeout", grace_seconds=options.grace_seconds
+                )
+                if cancel_result.already_exited:
+                    target, exit_reason = "", ""
+                else:
+                    cancel = cancel_result
+                    target, exit_reason = "timed_out", "timeout"
+                break
             time.sleep(options.poll_interval)
 
+        heartbeat.check()
         if runs.get_run(conn, run_id).status == "running":
             runs.transition_run(conn, run_id, "collecting")
         event_error = stream.close(
-            heartbeat=heartbeat,
+            heartbeat=heartbeat.check,
             heartbeat_interval=options.heartbeat_interval,
             poll_interval=options.poll_interval,
         )
-        candidate = collect_run(conn, run_id, adapter, prepared, runtime_dir=runtime_dir)
+        candidate, collection_error = _collect_with_fallback(
+            conn, run_id, adapter, prepared, runtime_dir=runtime_dir
+        )
+        heartbeat.check()
         if not target:
             target, exit_reason = _natural_terminal(prepared, candidate)
         _record_candidate(conn, run_id, candidate)
         runs.transition_run(conn, run_id, target, exit_reason=exit_reason)
+        if collection_error is not None:
+            raise collection_error
         if event_error is not None:
             if isinstance(event_error, AgentsCompareError):
                 raise event_error
@@ -549,6 +647,9 @@ def monitor_run(
     except BaseException:
         stream.close(stop=True, suppress_errors=True)
         raise
+    finally:
+        if owns_heartbeat:
+            heartbeat.stop()
 
 
 def _write_preparation_exit(control_dir: Path, error: BaseException) -> None:
@@ -627,13 +728,17 @@ def execute_run(
         )
     owner_id = owner_id or leases.new_owner_id()
     leases.acquire_lease(conn, run_id, owner_id=owner_id, ttl_seconds=options.lease_ttl)
+    heartbeat = _LeaseHeartbeat(conn, run_id, owner_id=owner_id, options=options)
+    heartbeat.start()
     try:
         runs.transition_run(conn, run_id, "preparing")
         sandbox: Sandbox | None = None
         prepared: PreparedRun | None = None
         try:
             sandbox = prepare_run_sandbox(conn, run_id, root=sandbox_root)
+            heartbeat.lease(conn)
             prepared_result = adapter.prepare(run_spec, sandbox, policy, profile)
+            heartbeat.lease(conn)
             if isinstance(prepared_result, Unsupported):
                 raise AgentsCompareError(
                     "adapter_prepare_unsupported",
@@ -645,7 +750,9 @@ def execute_run(
                 )
             prepared = prepared_result
             _write_prepared(prepared)
+            heartbeat.lease(conn)
         except BaseException as exc:
+            heartbeat.check()
             _fail_preparing(
                 conn,
                 run_id,
@@ -664,9 +771,11 @@ def execute_run(
             if options.timeout_seconds is None
             else _timestamp(started_wall + timedelta(seconds=options.timeout_seconds))
         )
+        heartbeat.lease(conn)
         try:
             process = adapter.start(prepared)
         except Exception as exc:
+            heartbeat.check()
             if _read_control_json(prepared.control_dir / "exit.json") is None:
                 _write_exit(
                     prepared,
@@ -677,12 +786,18 @@ def execute_run(
                     start_failed=True,
                     start_error=str(exc),
                 )
-            candidate = collect_run(conn, run_id, adapter, prepared, runtime_dir=runtime_dir)
+            candidate, collection_error = _collect_with_fallback(
+                conn, run_id, adapter, prepared, runtime_dir=runtime_dir
+            )
+            heartbeat.check()
             _record_candidate(conn, run_id, candidate)
             runs.transition_run(conn, run_id, "failed", exit_reason="start_failed")
+            if collection_error is not None:
+                raise collection_error from exc
             return RunOutcome(run_id, "failed", "start_failed", candidate, None)
 
         try:
+            heartbeat.lease(conn)
             leases.record_agent_process(
                 conn,
                 run_id,
@@ -705,8 +820,10 @@ def execute_run(
             owner_id=owner_id,
             options=options,
             runtime_dir=runtime_dir,
+            _heartbeat=heartbeat,
         )
     except BaseException:
+        heartbeat.stop()
         try:
             leases.release_lease(conn, run_id, owner_id=owner_id)
         except AgentsCompareError as exc:
@@ -714,6 +831,7 @@ def execute_run(
                 raise
         raise
     else:
+        heartbeat.stop()
         leases.release_lease(conn, run_id, owner_id=owner_id)
         return outcome
 
