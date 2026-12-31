@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Coding Agent 评测与协同平台"
 requires-python = ">=3.12"
 dependencies = [
+    "pyyaml>=6",
     "typer>=0.15",
 ]
 

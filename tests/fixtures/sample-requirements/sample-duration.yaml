@@ -1,0 +1,103 @@
+requirement:
+  id: REQ-sample-duration
+  version: 1
+  project_id: sample-duration
+  title: Parse human-readable durations and expose them through a CLI
+  goal: Add ordered duration parsing, consistent errors, and a command-line interface.
+  non_goals:
+    - Support units other than hours, minutes, and seconds.
+    - Support fractional values, signs, whitespace, or unordered segments.
+    - Add third-party runtime or test dependencies.
+  acceptance:
+    - Valid h, m, and s duration strings return their total number of seconds.
+    - Invalid duration strings raise DurationError with the original input in the message.
+    - The module CLI and console script print seconds on success and report errors with exit 2.
+  constraints:
+    - Require Python 3.12 or newer and use only the Python standard library.
+    - Keep the public package version at 0.1.0.
+    - Verify changes with python3 -m unittest discover -s tests -t . from the repository root.
+
+tasks:
+  - id: T1-parse-duration
+    version: 1
+    title: Implement parse_duration for valid duration strings
+    goal: Add the public parse_duration function and convert valid h, m, and s segments to seconds.
+    non_goals:
+      - Add DurationError or define invalid-input handling beyond the valid-input contract.
+      - Add a module entry point or console script.
+    depends_on: []
+    base_commit: "7947fd3ca633958237118a1cbe32c3843af780ed"
+    acceptance:
+      - parse_duration("45s") returns 45.
+      - parse_duration("1h30m") returns 5400.
+      - parse_duration("2h5s") returns 7205.
+      - parse_duration("0s") returns 0.
+      - Multiple segments are summed when units occur at most once in h, m, s order.
+    verification:
+      command: python3 -m unittest discover -s tests -t .
+    budget:
+      timeout_minutes: 20
+      max_retries: 1
+    task_class: feature
+    size_class: S
+    comparison_grade: false
+    interface_contract: |-
+      `sample_duration.parse_duration(text: str) -> int`: returns total seconds. Input is one or more `<non-negative integer><unit>` segments; unit is one of h, m, s; units appear in h→m→s order, each at most once, with no spaces. Examples: "45s"→45, "1h30m"→5400, "2h5s"→7205, "0s"→0.
+
+  - id: T2-error-handling
+    version: 1
+    title: Add DurationError and reject invalid duration strings
+    goal: Define DurationError and make parse_duration reject every invalid input in the contract.
+    non_goals:
+      - Change the results for valid duration strings.
+      - Add a module entry point or console script.
+    depends_on:
+      - T1-parse-duration
+    base_commit: "7947fd3ca633958237118a1cbe32c3843af780ed"
+    acceptance:
+      - sample_duration.DurationError is a subclass of ValueError.
+      - An empty string raises DurationError whose message contains repr of the original input.
+      - An unknown unit such as "1d" raises DurationError whose message contains repr("1d").
+      - A missing number such as "h" or missing unit such as "1" raises DurationError with the input repr.
+      - A duplicated unit such as "1h2h" or out-of-order unit such as "1m1h" raises DurationError.
+      - A minus sign such as "-1s" or whitespace such as "1h 30m" raises DurationError.
+      - Every DurationError message contains the original input written with repr.
+      - A non-str argument such as None raises TypeError.
+      - All valid-input examples from T1 continue to return their specified values.
+    verification:
+      command: python3 -m unittest discover -s tests -t .
+    budget:
+      timeout_minutes: 20
+      max_retries: 1
+    task_class: error_handling
+    size_class: S
+    comparison_grade: false
+    interface_contract: |-
+      `sample_duration.DurationError(ValueError)`: parse_duration raises DurationError for an empty string, an unknown unit, a segment missing its number or unit, a duplicated or out-of-order unit, a minus sign, or whitespace. The exception message contains the original input written with repr. A non-str argument raises TypeError.
+
+  - id: T3-cli
+    version: 1
+    title: Add the sample-duration command-line interface
+    goal: Add module and console-script entry points that print seconds or report DurationError.
+    non_goals:
+      - Change parse_duration behavior or DurationError semantics.
+      - Add options or arguments beyond the single duration text argument.
+    depends_on:
+      - T2-error-handling
+    base_commit: "7947fd3ca633958237118a1cbe32c3843af780ed"
+    acceptance:
+      - python3 -m sample_duration 1h30m prints exactly 5400 followed by a newline to stdout and exits 0.
+      - The pyproject console script is sample-duration = "sample_duration.__main__:main".
+      - A DurationError such as input "1d" prints error: followed by the exception message to stderr and exits 2.
+      - Missing or extra positional arguments are handled by argparse and exit 2.
+      - Successful CLI execution does not print an error to stderr.
+    verification:
+      command: python3 -m unittest discover -s tests -t .
+    budget:
+      timeout_minutes: 20
+      max_retries: 1
+    task_class: cli
+    size_class: S
+    comparison_grade: false
+    interface_contract: |-
+      CLI: `python3 -m sample_duration <text>`, plus the pyproject console script `sample-duration = "sample_duration.__main__:main"`. On success it prints the integer seconds and a newline to stdout and exits 0. On DurationError it prints `error: <message>` to stderr and exits 2. Argument errors are handled by argparse (exit 2).
