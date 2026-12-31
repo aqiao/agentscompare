@@ -304,7 +304,17 @@ def test_missing_run_is_rejected_before_disk_access(db, runtime_dir):
 
 @pytest.mark.parametrize(
     "name",
-    ["", "/tmp/output", "../output", "logs/../output", ".hidden", "logs/.hidden", "logs/./x"],
+    [
+        "",
+        "/tmp/output",
+        "../output",
+        "logs/../output",
+        ".hidden",
+        "logs/.hidden",
+        "logs/./x",
+        "bad\0name",
+        "directory/",
+    ],
 )
 def test_invalid_artifact_names_are_rejected(db, runtime_dir, name):
     with pytest.raises(AgentsCompareError) as info:
@@ -360,6 +370,26 @@ def test_existing_artifact_is_not_overwritten(db, runtime_dir):
     assert info.value.code == "artifact_exists"
     assert target.read_bytes() == b"original"
     assert db.execute("SELECT COUNT(*) FROM artifact").fetchone()[0] == 0
+
+
+def test_competing_same_name_write_preserves_registered_artifact(db, runtime_dir):
+    inner_records = []
+
+    def chunks():
+        yield b"outer"
+        inner_records.append(
+            write_artifact(db, "run-1", "output.log", b"inner", "raw_log", runtime_dir=runtime_dir)
+        )
+        yield b"-rest"
+
+    with pytest.raises(AgentsCompareError) as info:
+        write_artifact(db, "run-1", "output.log", chunks(), "raw_log", runtime_dir=runtime_dir)
+
+    assert info.value.code == "artifact_exists"
+    assert_record_matches_file(db, runtime_dir, inner_records[0], b"inner")
+    assert db.execute("SELECT COUNT(*) FROM artifact").fetchone()[0] == 1
+    directory = runtime_dir / "runs" / "run-1"
+    assert list(directory.glob(".*.tmp")) == []
 
 
 def test_register_requires_an_existing_regular_file(db, runtime_dir):

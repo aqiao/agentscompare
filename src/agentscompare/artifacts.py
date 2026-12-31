@@ -66,8 +66,12 @@ def _validate_kind(kind: str) -> None:
 
 def _validate_name(name: str) -> Path:
     path = Path(name)
-    if not name or path.is_absolute() or any(
-        segment.startswith(".") for segment in name.split("/")
+    if (
+        not name
+        or "\0" in name
+        or name.endswith("/")
+        or path.is_absolute()
+        or any(segment.startswith(".") for segment in name.split("/"))
     ):
         raise AgentsCompareError("invalid_artifact_name", f"非法产物路径：{name!r}")
     return path
@@ -203,7 +207,7 @@ def write_artifact(
 
     temporary = target.parent / f".{target.name}.{uuid.uuid4().hex}.tmp"
     fd = -1
-    renamed = False
+    published = False
     try:
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, FILE_MODE)
         os.fchmod(fd, FILE_MODE)
@@ -216,8 +220,12 @@ def write_artifact(
             stream.flush()
             os.fsync(stream.fileno())
 
-        os.replace(temporary, target)
-        renamed = True
+        try:
+            os.link(temporary, target)
+        except FileExistsError as exc:
+            raise AgentsCompareError("artifact_exists", f"产物已存在：{target}") from exc
+        published = True
+        temporary.unlink()
         _fsync_directory(target.parent)
         record = _new_record(run_id, relative, kind, target)
         with transaction(conn):
@@ -230,7 +238,7 @@ def write_artifact(
             except OSError:
                 pass
         _discard(temporary)
-        if renamed:
+        if published:
             _discard(target)
         raise
 
