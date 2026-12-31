@@ -109,7 +109,15 @@ def _execute(step: dict[str, Any], repo: Path) -> int | None:
         target = _resolve(repo, step["path"])
         target.write_text(step["content"], encoding="utf-8")
     elif operation == "delete_file":
-        _resolve(repo, step["path"]).unlink()
+        relative_path = step["path"]
+        _resolve(repo, relative_path)
+        path = repo / relative_path
+        parent = path.parent.resolve()
+        try:
+            parent.relative_to(repo)
+        except ValueError as exc:
+            raise ValueError(f"文件路径越出 repo：{relative_path}") from exc
+        (parent / path.name).unlink()
     elif operation == "emit":
         _stdout(json.dumps(step["event"], ensure_ascii=False, separators=(",", ":")))
     elif operation == "emit_raw":

@@ -16,7 +16,6 @@ from typing import Any, NoReturn
 
 from agentscompare.adapters.process import SubprocessAgentProcess, collect_from_control_dir
 from agentscompare.adapters.spi import (
-    USAGE_UNITS,
     AccountSnapshot,
     AgentCapabilities,
     AgentCostReport,
@@ -92,6 +91,23 @@ _USAGE_FIELDS = {
 
 def _scenario_invalid(message: str, details: dict[str, Any] | None = None) -> NoReturn:
     raise AgentsCompareError("fake_scenario_invalid", message, details)
+
+
+def _validate_utf8(value: Any) -> None:
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise AgentsCompareError(
+                "fake_scenario_invalid", "Fake 场景字符串必须是有效 UTF-8"
+            ) from exc
+    elif isinstance(value, Mapping):
+        for key, item in value.items():
+            _validate_utf8(key)
+            _validate_utf8(item)
+    elif isinstance(value, list | tuple):
+        for item in value:
+            _validate_utf8(item)
 
 
 def _relative_path(value: Any, *, step: int) -> str:
@@ -175,8 +191,8 @@ def _usage_record(value: Any, index: int) -> UsageRecord:
     parser_version = data.get("parser_version", "fake-1")
     model = data.get("model")
     source_ref = data.get("source_ref")
-    if unit not in USAGE_UNITS or not isinstance(unit, str):
-        _scenario_invalid("Fake usage.unit 未知", {"usage": index})
+    if not isinstance(unit, str) or unit != "token":
+        _scenario_invalid("Fake usage.unit 只支持 token", {"usage": index})
     if not isinstance(kind, str) or not kind:
         _scenario_invalid("Fake usage.kind 必须是非空字符串", {"usage": index})
     if channel != "stream" or parser_version != "fake-1":
@@ -248,6 +264,7 @@ class FakeScenario:
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> FakeScenario:
+        _validate_utf8(value)
         if not isinstance(value, Mapping):
             _scenario_invalid("Fake 场景必须是 JSON object")
         data = dict(value)

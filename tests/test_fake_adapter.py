@@ -223,6 +223,15 @@ def test_scenario_accepts_every_operation_and_normalizes_defaults():
         {"steps": [], "start_failure": 1},
         {"steps": [], "usage": {}},
         {"steps": [], "usage": [{"unit": "unknown", "kind": "input", "quantity": 1}]},
+        {"steps": [], "usage": [{"unit": [], "kind": "input", "quantity": 1}]},
+        {"steps": [], "usage": [{"unit": {}, "kind": "input", "quantity": 1}]},
+        {"steps": [], "usage": [{"unit": "credit", "kind": "credits", "quantity": 1}]},
+        {"steps": [], "usage": [{"unit": "quota_pct", "kind": "quota", "quantity": 1}]},
+        {"steps": [{"op": "write_file", "path": "a.txt", "content": "\ud800"}]},
+        {"steps": [{"op": "emit_raw", "line": "\ud800"}]},
+        {"steps": [{"op": "stderr", "line": "\ud800"}]},
+        {"steps": [{"op": "emit", "event": {"message": "\ud800"}}]},
+        {"steps": [], "session_id": "\ud800"},
         {"steps": [], "extra": True},
     ],
 )
@@ -252,11 +261,13 @@ def test_prepare_rejects_symlink_escape_before_writing_control_dir(sandbox, tmp_
 
 
 @pytest.mark.plan("A-09-AC1")
-def test_prepare_writes_only_control_dir_and_preserves_execution_inputs(sandbox):
+def test_prepare_writes_only_control_dir_and_preserves_execution_inputs(sandbox, monkeypatch):
     before = git(sandbox.repo_dir, "status", "--porcelain")
     adapter = FakeAdapter({"session_id": "session-test", "steps": []})
+    monkeypatch.setenv("GIT_DIR", str(sandbox.repo_dir / ".git"))
 
     prepared = prepare(adapter, sandbox)
+    monkeypatch.delenv("GIT_DIR")
 
     assert prepared.adapter_name == "fake"
     assert prepared.adapter_version == "1"
@@ -470,6 +481,29 @@ def test_fake_agent_rechecks_paths_after_prepare(sandbox, tmp_path):
     assert process.wait(timeout=3) == 2
     assert not (outside / "escaped.txt").exists()
     assert "越出 repo" in adapter.collect(prepared).native_error
+
+
+@pytest.mark.plan("A-09-AC1")
+def test_delete_file_removes_file_or_symlink_without_touching_target(sandbox):
+    (sandbox.repo_dir / "old.txt").write_text("old\n", encoding="utf-8")
+    (sandbox.repo_dir / "target.txt").write_text("keep\n", encoding="utf-8")
+    link = sandbox.repo_dir / "link.txt"
+    link.symlink_to("target.txt")
+    adapter = FakeAdapter(
+        {
+            "steps": [
+                {"op": "delete_file", "path": "old.txt"},
+                {"op": "delete_file", "path": "link.txt"},
+            ]
+        }
+    )
+    prepared = prepare(adapter, sandbox)
+    process = adapter.start(prepared)
+
+    assert process.wait(timeout=3) == 0
+    assert not (sandbox.repo_dir / "old.txt").exists()
+    assert not link.is_symlink()
+    assert (sandbox.repo_dir / "target.txt").read_text(encoding="utf-8") == "keep\n"
 
 
 @pytest.mark.plan("A-09-AC1")
