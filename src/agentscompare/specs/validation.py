@@ -1,0 +1,324 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
+from functools import lru_cache
+from importlib import resources
+from pathlib import Path
+from typing import Any
+
+import jsonschema
+import yaml
+
+from agentscompare.errors import AgentsCompareError
+
+_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_TASK_HASH_KEYS = (
+    "id",
+    "title",
+    "goal",
+    "non_goals",
+    "depends_on",
+    "base_commit",
+    "acceptance",
+    "verification",
+    "budget",
+    "task_class",
+    "size_class",
+    "comparison_grade",
+    "interface_contract",
+)
+
+
+@dataclass(frozen=True)
+class SpecIssue:
+    code: str
+    path: str
+    message: str
+    cycle: list[str] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "code": self.code,
+            "path": self.path,
+            "message": self.message,
+        }
+        if self.cycle is not None:
+            result["cycle"] = self.cycle
+        return result
+
+
+@dataclass(frozen=True)
+class ValidatedSpec:
+    path: Path
+    requirement: dict[str, Any]
+    tasks: list[dict[str, Any]]
+    requirement_hash: str
+    task_hashes: dict[str, str]
+    order: list[str]
+
+
+@lru_cache(maxsize=1)
+def _validator() -> jsonschema.Draft202012Validator:
+    schema_path = resources.files("agentscompare.specs").joinpath(
+        "schema/requirement-spec.schema.json"
+    )
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    jsonschema.Draft202012Validator.check_schema(schema)
+    return jsonschema.Draft202012Validator(schema)
+
+
+def load_spec_file(path: Path) -> Any:
+    spec_path = Path(path)
+    try:
+        text = spec_path.read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        raise AgentsCompareError("spec_not_found", f"规格文件不存在：{spec_path}") from exc
+    except UnicodeDecodeError as exc:
+        raise AgentsCompareError(
+            "spec_invalid",
+            f"无法解析规格文件：{spec_path}",
+            {"issues": [{"code": "parse_error", "path": "$", "message": str(exc)}]},
+        ) from exc
+
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise AgentsCompareError(
+            "spec_invalid",
+            f"无法解析规格文件：{spec_path}",
+            {"issues": [{"code": "parse_error", "path": "$", "message": str(exc)}]},
+        ) from exc
+    if not isinstance(data, Mapping):
+        issue = SpecIssue("parse_error", "$", "规格文件顶层必须是对象")
+        raise AgentsCompareError(
+            "spec_invalid",
+            f"无法解析规格文件：{spec_path}",
+            {"issues": [issue.to_dict()]},
+        )
+    return data
+
+
+def validate_spec(data: Any) -> list[SpecIssue]:
+    if not isinstance(data, Mapping):
+        return [SpecIssue("parse_error", "$", "规格文件顶层必须是对象")]
+
+    issues = [
+        issue
+        for error in _validator().iter_errors(data)
+        for issue in _issues_from_schema_error(error)
+    ]
+    issues.extend(_dependency_issues(data))
+    unique_issues = {
+        (issue.code, issue.path, issue.message, tuple(issue.cycle or [])): issue
+        for issue in issues
+    }
+    return sorted(unique_issues.values(), key=lambda issue: issue.path)
+
+
+def check_spec(path: Path) -> ValidatedSpec:
+    spec_path = Path(path)
+    data = load_spec_file(spec_path)
+    issues = validate_spec(data)
+    if issues:
+        raise AgentsCompareError(
+            "spec_invalid",
+            f"规格校验失败，共 {len(issues)} 个问题",
+            {"issues": [issue.to_dict() for issue in issues]},
+        )
+
+    requirement = dict(data["requirement"])
+    tasks = []
+    for task in data["tasks"]:
+        normalized = dict(task)
+        normalized.setdefault("interface_contract", None)
+        tasks.append(normalized)
+    return ValidatedSpec(
+        path=spec_path,
+        requirement=requirement,
+        tasks=tasks,
+        requirement_hash=requirement_hash(requirement),
+        task_hashes={task["id"]: task_hash(task) for task in tasks},
+        order=_topological_order(tasks),
+    )
+
+
+def requirement_hash(req: Mapping) -> str:
+    content = {key: value for key, value in req.items() if key != "version"}
+    return _content_hash(content)
+
+
+def task_hash(task: Mapping) -> str:
+    content = {key: task.get(key) for key in _TASK_HASH_KEYS}
+    return _content_hash(content)
+
+
+def _content_hash(content: Mapping) -> str:
+    serialized = json.dumps(
+        content, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(serialized).hexdigest()
+
+
+def _format_path(parts: Iterator[Any]) -> str:
+    path = ""
+    for part in parts:
+        if isinstance(part, int):
+            path += f"[{part}]"
+        elif path:
+            path += f".{part}"
+        else:
+            path = str(part)
+    return path or "$"
+
+
+def _child_path(parent: str, field: Any) -> str:
+    return f"{parent}.{field}" if parent != "$" else str(field)
+
+
+def _issues_from_schema_error(error: jsonschema.ValidationError) -> list[SpecIssue]:
+    path = _format_path(iter(error.absolute_path))
+    if error.validator == "required":
+        issues = []
+        missing_fields = [field for field in error.validator_value if field not in error.instance]
+        for field in missing_fields:
+            field_path = _child_path(path, field)
+            code = "missing_field"
+            if field == "interface_contract" and error.instance.get("comparison_grade") is True:
+                code = "missing_interface_contract"
+            issues.append(SpecIssue(code, field_path, f"缺少必填字段：{field}"))
+        return issues
+
+    if error.validator == "additionalProperties":
+        known_fields = set(error.schema.get("properties", {}))
+        unknown_fields = [field for field in error.instance if field not in known_fields]
+        return [
+            SpecIssue("unknown_field", _child_path(path, field), f"未知字段：{field}")
+            for field in unknown_fields
+        ]
+
+    return [SpecIssue("invalid_value", path, error.message)]
+
+
+def _valid_dependency_task(task: Any) -> bool:
+    if not isinstance(task, Mapping):
+        return False
+    task_id = task.get("id")
+    dependencies = task.get("depends_on")
+    return (
+        isinstance(task_id, str)
+        and _ID_PATTERN.fullmatch(task_id) is not None
+        and isinstance(dependencies, list)
+        and all(
+            isinstance(dependency, str) and _ID_PATTERN.fullmatch(dependency) is not None
+            for dependency in dependencies
+        )
+        and len(dependencies) == len(set(dependencies))
+    )
+
+
+def _dependency_issues(data: Mapping) -> list[SpecIssue]:
+    raw_tasks = data.get("tasks")
+    if not isinstance(raw_tasks, list):
+        return []
+
+    indexed_tasks = [
+        (index, task) for index, task in enumerate(raw_tasks) if _valid_dependency_task(task)
+    ]
+    tasks_by_id: dict[str, tuple[int, Mapping]] = {}
+    issues: list[SpecIssue] = []
+    for index, task in indexed_tasks:
+        task_id = task["id"]
+        if task_id in tasks_by_id:
+            issues.append(
+                SpecIssue("duplicate_task_id", f"tasks[{index}].id", f"Task id 重复：{task_id}")
+            )
+        else:
+            tasks_by_id[task_id] = (index, task)
+
+    for index, task in indexed_tasks:
+        for dependency_index, dependency in enumerate(task["depends_on"]):
+            if dependency not in tasks_by_id:
+                issues.append(
+                    SpecIssue(
+                        "missing_dependency",
+                        f"tasks[{index}].depends_on[{dependency_index}]",
+                        f"依赖的 Task 不存在：{dependency}",
+                    )
+                )
+
+    graph = {
+        task_id: [dep for dep in task["depends_on"] if dep in tasks_by_id]
+        for task_id, (_, task) in tasks_by_id.items()
+    }
+    issues.extend(_cycle_issues(graph, tasks_by_id))
+    return issues
+
+
+def _cycle_key(cycle: list[str]) -> tuple[str, ...]:
+    nodes = cycle[:-1]
+    rotations = [tuple(nodes[index:] + nodes[:index]) for index in range(len(nodes))]
+    return min(rotations)
+
+
+def _cycle_issues(
+    graph: dict[str, list[str]], tasks_by_id: dict[str, tuple[int, Mapping]]
+) -> list[SpecIssue]:
+    state: dict[str, int] = {}
+    stack: list[str] = []
+    positions: dict[str, int] = {}
+    reported: set[tuple[str, ...]] = set()
+    issues: list[SpecIssue] = []
+
+    def visit(task_id: str) -> None:
+        state[task_id] = 1
+        positions[task_id] = len(stack)
+        stack.append(task_id)
+        for dependency in graph[task_id]:
+            if state.get(dependency, 0) == 0:
+                visit(dependency)
+            elif state[dependency] == 1:
+                cycle = stack[positions[dependency] :] + [dependency]
+                key = _cycle_key(cycle)
+                if key not in reported:
+                    reported.add(key)
+                    task_index = tasks_by_id[task_id][0]
+                    issues.append(
+                        SpecIssue(
+                            "dependency_cycle",
+                            f"tasks[{task_index}].depends_on",
+                            "Task 依赖存在环：" + " -> ".join(cycle),
+                            cycle,
+                        )
+                    )
+        stack.pop()
+        del positions[task_id]
+        state[task_id] = 2
+
+    for task_id in graph:
+        if state.get(task_id, 0) == 0:
+            visit(task_id)
+    return issues
+
+
+def _topological_order(tasks: list[dict[str, Any]]) -> list[str]:
+    file_order = {task["id"]: index for index, task in enumerate(tasks)}
+    remaining = {
+        task["id"]: set(task["depends_on"])
+        for task in tasks
+    }
+    order: list[str] = []
+    while remaining:
+        ready = [task_id for task_id, dependencies in remaining.items() if not dependencies]
+        ready.sort(key=file_order.__getitem__)
+        if not ready:
+            raise ValueError("validated dependency graph unexpectedly contains a cycle")
+        for task_id in ready:
+            order.append(task_id)
+            del remaining[task_id]
+        for dependencies in remaining.values():
+            dependencies.difference_update(ready)
+    return order

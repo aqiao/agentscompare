@@ -1,0 +1,361 @@
+import copy
+import json
+import re
+import sys
+
+import pytest
+import yaml
+
+from agentscompare import cli
+from agentscompare.errors import AgentsCompareError
+from agentscompare.output import emit_error
+from agentscompare.specs import (
+    SpecIssue,
+    check_spec,
+    load_spec_file,
+    requirement_hash,
+    task_hash,
+    validate_spec,
+)
+
+BASE_COMMIT = "0" * 40
+
+
+def make_spec():
+    return {
+        "requirement": {
+            "id": "REQ-test",
+            "version": 1,
+            "project_id": "project-test",
+            "title": "Test requirement",
+            "goal": "Validate specifications",
+            "non_goals": [],
+            "acceptance": ["Invalid specifications are rejected"],
+            "constraints": [],
+        },
+        "tasks": [
+            {
+                "id": "A",
+                "version": 1,
+                "title": "Task A",
+                "goal": "Implement A",
+                "non_goals": [],
+                "depends_on": [],
+                "base_commit": BASE_COMMIT,
+                "acceptance": ["A works"],
+                "verification": {"command": "pytest tests/test_a.py"},
+                "budget": {"timeout_minutes": 10, "max_retries": 0},
+                "task_class": "feature",
+                "size_class": "S",
+                "comparison_grade": False,
+            },
+            {
+                "id": "B",
+                "version": 1,
+                "title": "Task B",
+                "goal": "Implement B",
+                "non_goals": [],
+                "depends_on": ["A"],
+                "base_commit": BASE_COMMIT,
+                "acceptance": ["B works"],
+                "verification": {"command": "pytest tests/test_b.py"},
+                "budget": {"timeout_minutes": 20, "max_retries": 1},
+                "task_class": "feature",
+                "size_class": "M",
+                "comparison_grade": False,
+            },
+        ],
+    }
+
+
+def issue_codes_and_paths(data):
+    return {(issue.code, issue.path) for issue in validate_spec(data)}
+
+
+@pytest.mark.plan("A-05-AC1")
+def test_missing_required_fields_point_to_the_fields():
+    data = make_spec()
+    del data["requirement"]["goal"]
+    del data["tasks"][0]["size_class"]
+
+    assert issue_codes_and_paths(data) == {
+        ("missing_field", "requirement.goal"),
+        ("missing_field", "tasks[0].size_class"),
+    }
+
+
+@pytest.mark.plan("A-05-AC1")
+def test_invalid_and_unknown_fields_have_specific_paths():
+    data = make_spec()
+    data["requirement"]["title"] = ""
+    data["tasks"][0]["size_class"] = "XL"
+    data["tasks"][0]["unexpected"] = True
+
+    assert issue_codes_and_paths(data) == {
+        ("invalid_value", "requirement.title"),
+        ("invalid_value", "tasks[0].size_class"),
+        ("unknown_field", "tasks[0].unexpected"),
+    }
+
+
+@pytest.mark.plan("A-05-AC1")
+def test_comparison_task_requires_an_interface_contract():
+    data = make_spec()
+    data["tasks"][0]["comparison_grade"] = True
+
+    assert issue_codes_and_paths(data) == {
+        ("missing_interface_contract", "tasks[0].interface_contract")
+    }
+
+
+@pytest.mark.plan("A-05-AC1")
+@pytest.mark.parametrize("contract", ["", {}, None])
+def test_comparison_task_rejects_an_empty_interface_contract(contract):
+    data = make_spec()
+    data["tasks"][0]["comparison_grade"] = True
+    data["tasks"][0]["interface_contract"] = contract
+
+    assert issue_codes_and_paths(data) == {("invalid_value", "tasks[0].interface_contract")}
+
+
+@pytest.mark.plan("A-05-AC1")
+def test_duplicate_task_id_points_to_the_second_id():
+    data = make_spec()
+    data["tasks"][1]["id"] = "A"
+
+    assert issue_codes_and_paths(data) == {("duplicate_task_id", "tasks[1].id")}
+
+
+@pytest.mark.plan("A-05-AC1")
+def test_missing_dependency_points_to_the_dependency_element():
+    data = make_spec()
+    data["tasks"][1]["depends_on"] = ["does-not-exist"]
+
+    assert issue_codes_and_paths(data) == {
+        ("missing_dependency", "tasks[1].depends_on[0]")
+    }
+
+
+@pytest.mark.plan("A-05-AC1")
+def test_dependency_cycle_reports_the_complete_cycle():
+    data = make_spec()
+    data["tasks"][0]["depends_on"] = ["B"]
+
+    issues = validate_spec(data)
+
+    assert len(issues) == 1
+    assert issues[0].code == "dependency_cycle"
+    assert issues[0].cycle == ["A", "B", "A"]
+    assert issues[0].to_dict()["cycle"] == ["A", "B", "A"]
+
+
+@pytest.mark.plan("A-05-AC1")
+def test_self_dependency_is_a_cycle():
+    data = make_spec()
+    data["tasks"][0]["depends_on"] = ["A"]
+
+    issues = validate_spec(data)
+
+    assert len(issues) == 1
+    assert issues[0].code == "dependency_cycle"
+    assert issues[0].cycle == ["A", "A"]
+
+
+@pytest.mark.plan("A-05-AC1")
+def test_all_issues_are_returned_in_path_order():
+    data = make_spec()
+    del data["requirement"]["goal"]
+    data["tasks"][1]["depends_on"] = ["missing"]
+    data["tasks"][0]["size_class"] = "invalid"
+
+    issues = validate_spec(data)
+
+    assert [issue.path for issue in issues] == [
+        "requirement.goal",
+        "tasks[0].size_class",
+        "tasks[1].depends_on[0]",
+    ]
+
+
+def test_check_spec_normalizes_tasks_and_computes_hashes(tmp_path):
+    data = make_spec()
+    path = tmp_path / "spec.yaml"
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+
+    spec = check_spec(path)
+
+    assert spec.path == path
+    assert spec.requirement == data["requirement"]
+    assert spec.tasks[0]["interface_contract"] is None
+    assert spec.requirement_hash == requirement_hash(data["requirement"])
+    assert spec.task_hashes == {
+        "A": task_hash(spec.tasks[0]),
+        "B": task_hash(spec.tasks[1]),
+    }
+    assert spec.order == ["A", "B"]
+    assert all(re.fullmatch(r"[0-9a-f]{64}", value) for value in spec.task_hashes.values())
+
+
+def test_check_spec_raises_all_structured_issues(tmp_path):
+    data = make_spec()
+    del data["requirement"]["goal"]
+    path = tmp_path / "spec.yaml"
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+
+    with pytest.raises(AgentsCompareError) as caught:
+        check_spec(path)
+
+    assert caught.value.code == "spec_invalid"
+    assert caught.value.details == {
+        "issues": [
+            {
+                "code": "missing_field",
+                "path": "requirement.goal",
+                "message": "缺少必填字段：goal",
+            }
+        ]
+    }
+
+
+def test_load_spec_file_reports_a_missing_file(tmp_path):
+    with pytest.raises(AgentsCompareError) as caught:
+        load_spec_file(tmp_path / "missing.yaml")
+
+    assert caught.value.code == "spec_not_found"
+
+
+@pytest.mark.parametrize("content", ["tasks: [", "- not-a-mapping"])
+def test_load_spec_file_reports_parse_errors(tmp_path, content):
+    path = tmp_path / "spec.yaml"
+    path.write_text(content, encoding="utf-8")
+
+    with pytest.raises(AgentsCompareError) as caught:
+        load_spec_file(path)
+
+    assert caught.value.code == "spec_invalid"
+    assert caught.value.details["issues"][0]["code"] == "parse_error"
+
+
+def changed_value(value):
+    if isinstance(value, bool):
+        return not value
+    if isinstance(value, str):
+        return value + "-changed"
+    if isinstance(value, list):
+        return [*value, "changed"]
+    if isinstance(value, dict):
+        return {**value, "changed": True}
+    if value is None:
+        return "contract"
+    raise AssertionError(f"Unsupported test value: {value!r}")
+
+
+@pytest.mark.parametrize(
+    "field", ["id", "project_id", "title", "goal", "non_goals", "acceptance", "constraints"]
+)
+def test_requirement_hash_changes_for_every_content_field(field):
+    requirement = make_spec()["requirement"]
+    changed = copy.deepcopy(requirement)
+    changed[field] = changed_value(changed[field])
+
+    assert requirement_hash(changed) != requirement_hash(requirement)
+
+
+def test_requirement_hash_ignores_version():
+    requirement = make_spec()["requirement"]
+    changed = {**requirement, "version": 99}
+
+    assert requirement_hash(changed) == requirement_hash(requirement)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "id",
+        "title",
+        "goal",
+        "non_goals",
+        "depends_on",
+        "base_commit",
+        "acceptance",
+        "verification",
+        "budget",
+        "task_class",
+        "size_class",
+        "comparison_grade",
+        "interface_contract",
+    ],
+)
+def test_task_hash_changes_for_every_content_field(field):
+    task = {**make_spec()["tasks"][0], "interface_contract": None}
+    changed = copy.deepcopy(task)
+    changed[field] = changed_value(changed[field])
+
+    assert task_hash(changed) != task_hash(task)
+
+
+def test_task_hash_ignores_version_status_and_missing_null_contract():
+    task = make_spec()["tasks"][0]
+    changed = {**task, "version": 99, "status": "ready", "interface_contract": None}
+
+    assert task_hash(changed) == task_hash(task)
+
+
+def test_topological_order_uses_file_order_within_dependency_levels(tmp_path):
+    data = make_spec()
+    data["tasks"][1]["depends_on"] = []
+    data["tasks"].reverse()
+    path = tmp_path / "spec.yaml"
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+
+    assert check_spec(path).order == ["B", "A"]
+
+
+def test_spec_issue_omits_an_absent_cycle():
+    assert SpecIssue("invalid_value", "tasks[0].id", "invalid").to_dict() == {
+        "code": "invalid_value",
+        "path": "tasks[0].id",
+        "message": "invalid",
+    }
+
+
+@pytest.mark.parametrize("json_mode", [True, False])
+def test_main_prints_error_details(monkeypatch, capsys, json_mode):
+    details = {
+        "issues": [
+            {"code": "missing_field", "path": "requirement.goal", "message": "缺少目标"}
+        ]
+    }
+
+    def fail_validation():
+        raise AgentsCompareError("spec_invalid", "规格校验失败", details)
+
+    monkeypatch.setattr(cli.paths, "workspace_root", fail_validation)
+    argv = ["agentscompare", "--json", "paths"] if json_mode else ["agentscompare", "paths"]
+    monkeypatch.setattr(sys, "argv", argv)
+
+    with pytest.raises(SystemExit) as caught:
+        cli.main()
+
+    captured = capsys.readouterr()
+    assert caught.value.code == 1
+    if json_mode:
+        assert json.loads(captured.out) == {
+            "ok": False,
+            "error": {"code": "spec_invalid", "message": "规格校验失败", "details": details},
+        }
+        assert captured.err == ""
+    else:
+        assert captured.out == ""
+        assert captured.err == (
+            "错误 [spec_invalid]: 规格校验失败\n  - requirement.goal: 缺少目标\n"
+        )
+
+
+def test_error_without_details_keeps_the_existing_json_shape(capsys):
+    emit_error("example_error", "example message")
+
+    assert capsys.readouterr().out == (
+        '{"ok": false, "error": {"code": "example_error", "message": "example message"}}\n'
+    )
+    assert AgentsCompareError("example_error", "example message").details is None
