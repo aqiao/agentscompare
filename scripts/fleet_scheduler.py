@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -13,9 +14,12 @@ import sys
 import tempfile
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fleet_recovery  # noqa: E402
 
 ROLES = {"frontend", "backend"}
 ROLE_NAMES = {"controller", "frontend", "backend", "reviewer"}
@@ -193,6 +197,8 @@ def parse_review(text: str, head_commit: str) -> dict[str, Any]:
         review["github_user"] = payload["github_user"]
     if payload.get("native_state"):
         review["native_state"] = payload["native_state"]
+    if isinstance(payload.get("usage"), dict):
+        review["usage"] = payload["usage"]
     return review
 
 
@@ -281,8 +287,57 @@ def run_logged(
                 process.wait()
             raise FleetError(f"Agent 超时，日志：{stdout_path}") from None
     if return_code != 0:
-        detail = stderr_path.read_text(errors="replace")[-4000:]
-        raise FleetError(f"Agent 退出码 {return_code}：{detail}")
+        err_tail = stderr_path.read_text(errors="replace")[-2500:]
+        out_tail = stdout_path.read_text(errors="replace")[-2500:]
+        raise FleetError(f"Agent 退出码 {return_code}：{err_tail}\n{out_tail}")
+
+
+def run_gate_command(command: str, cwd: Path, log_path: Path, timeout: int) -> None:
+    with log_path.open("w") as log:
+        process = subprocess.Popen(
+            ["bash", "-lc", command],
+            cwd=cwd,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            env={**os.environ, "PATH": REMOTE_PATH},
+        )
+        try:
+            return_code = process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGTERM)
+            try:
+                process.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+            raise FleetError(f"LOCAL_GATE_FAILED: 命令超时 `{command}`") from None
+    tail = log_path.read_text(errors="replace")[-3500:]
+    if return_code != 0:
+        raise FleetError(f"LOCAL_GATE_FAILED: `{command}` 退出码 {return_code}\n{tail}")
+
+
+def check_issue_budget(store: Store, config: dict[str, Any], issue_number: int) -> None:
+    totals = store.issue_budget_totals(issue_number)
+    kiro_limit = float(config.get("max_issue_kiro_credits", 200.0))
+    kimi_limit = int(config.get("max_issue_kimi_tokens", 15_000_000))
+    global_kiro_limit = float(config.get("max_global_kiro_credits_per_hour", 600.0))
+    since = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+    window = store.window_budget_totals(since)
+    if totals["credits"] >= kiro_limit:
+        raise fleet_recovery.BudgetExceededError(
+            f"BUDGET_EXCEEDED: issue #{issue_number} Kiro credits "
+            f"{totals['credits']:.2f} >= {kiro_limit}"
+        )
+    total_tokens = totals["input_tokens"] + totals["output_tokens"]
+    if total_tokens >= kimi_limit:
+        raise fleet_recovery.BudgetExceededError(
+            f"BUDGET_EXCEEDED: issue #{issue_number} tokens {total_tokens} >= {kimi_limit}"
+        )
+    if window["credits"] >= global_kiro_limit:
+        raise fleet_recovery.BudgetExceededError(
+            f"BUDGET_EXCEEDED: 1 小时窗口全局 Kiro credits "
+            f"{window['credits']:.2f} >= {global_kiro_limit}"
+        )
 
 
 def reviewer_login(config: dict[str, Any]) -> str:
@@ -331,6 +386,25 @@ class Store:
                     task_id TEXT,
                     event TEXT NOT NULL,
                     payload TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS budget_ledger (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    issue_number INTEGER NOT NULL,
+                    role TEXT NOT NULL,
+                    credits REAL NOT NULL DEFAULT 0,
+                    input_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS incidents (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    issue_number INTEGER,
+                    task_id TEXT,
+                    category TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    signature TEXT NOT NULL,
+                    error TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
                 """
@@ -433,6 +507,57 @@ class Store:
             ).fetchone()
             return int(row["count"])
 
+    def record_budget(self, issue_number: int, role: str, usage: dict[str, Any]) -> None:
+        with self.connect() as db:
+            db.execute(
+                "INSERT INTO budget_ledger(issue_number,role,credits,"
+                "input_tokens,output_tokens,created_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (
+                    issue_number,
+                    role,
+                    float(usage.get("credits") or 0.0),
+                    int(usage.get("input_tokens") or 0),
+                    int(usage.get("output_tokens") or 0),
+                    utc_now(),
+                ),
+            )
+
+    def issue_budget_totals(self, issue_number: int) -> dict[str, float]:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT COALESCE(SUM(credits),0),COALESCE(SUM(input_tokens),0),"
+                "COALESCE(SUM(output_tokens),0) FROM budget_ledger WHERE issue_number=?",
+                (issue_number,),
+            ).fetchone()
+        return {"credits": row[0], "input_tokens": row[1], "output_tokens": row[2]}
+
+    def window_budget_totals(self, since_iso: str) -> dict[str, float]:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT COALESCE(SUM(credits),0),COALESCE(SUM(input_tokens),0),"
+                "COALESCE(SUM(output_tokens),0) FROM budget_ledger WHERE created_at>=?",
+                (since_iso,),
+            ).fetchone()
+        return {"credits": row[0], "input_tokens": row[1], "output_tokens": row[2]}
+
+    def record_incident(
+        self,
+        issue_number: int,
+        task_id: str | None,
+        category: str,
+        action: str,
+        signature: str,
+        error: str,
+    ) -> None:
+        with self.connect() as db:
+            db.execute(
+                "INSERT INTO incidents(issue_number,task_id,category,"
+                "action,signature,error,created_at) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (issue_number, task_id, category, action, signature, error, utc_now()),
+            )
+
 
 def save_plan(
     store: Store, issue_number: int, plan: dict[str, Any], context: dict[str, Any]
@@ -531,6 +656,7 @@ def decompose(config: dict[str, Any], store: Store, issue: dict[str, Any]) -> di
 }}
 ```
 """
+    check_issue_budget(store, config, issue_number)
     run_logged(
         [
             "kiro-cli",
@@ -547,6 +673,18 @@ def decompose(config: dict[str, Any], store: Store, issue: dict[str, Any]) -> di
         stdout_path=output_dir / "decompose-output.txt",
         stderr_path=output_dir / "decompose-stderr.log",
         timeout=int(config["agent_timeout_seconds"]),
+    )
+    store.record_budget(
+        issue_number,
+        "controller",
+        {
+            "credits": fleet_recovery.parse_kiro_credits(
+                (output_dir / "decompose-output.txt").read_text(errors="replace")
+                + (output_dir / "decompose-stderr.log").read_text(errors="replace")
+            ),
+            "input_tokens": 0,
+            "output_tokens": 0,
+        },
     )
     plan = validate_plan(extract_json((output_dir / "decompose-output.txt").read_text(), "tasks"))
     context = {
@@ -616,7 +754,9 @@ def implement_prompt(request: dict[str, Any]) -> str:
 项目约定位于 control/ 目录，请阅读适用文件。只修改本任务需要的文件，保持改动聚焦。
 - 运行相关测试。
 - 不要 push、创建 PR、审批或合并；控制器负责这些操作。
-- 你可以本地提交，也可以留下未提交修改。
+- 你可以本地提交，也可以留下未提交修改；在当前分支已有提交基础上追加新提交。
+- 不要执行 git reset、git rebase 或 --amend 改写已有提交历史。
+- 分支名、PR 标题、PR 正文由平台统一管理，不要修改它们；专注代码与测试。
 - 完成后说明实现和实际执行的测试。
 """
     if request.get("test_command"):
@@ -638,6 +778,8 @@ def run_implement(request: dict[str, Any]) -> dict[str, Any]:
     )
     workspace.mkdir(parents=True, exist_ok=True, mode=0o700)
     repo_dir = workspace / "repo"
+    if repo_dir.exists():
+        shutil.rmtree(repo_dir)
     branch = request["branch"]
     remote_ref = f"refs/heads/{branch}"
     remote_exists = bool(
@@ -696,33 +838,50 @@ def run_implement(request: dict[str, Any]) -> dict[str, Any]:
     head = run_checked(["git", "rev-parse", "HEAD"], cwd=repo_dir).stdout.strip()
     if changes:
         run_checked(["git", "add", "-A"], cwd=repo_dir)
-        run_checked(
-            [
-                "git",
-                "commit",
-                "-m",
-                f"feat({request['task_id']}): {request['task']['title']}\n\n"
-                f"Issue: #{request['issue_number']}",
-            ],
-            cwd=repo_dir,
+        commit_message = (
+            f"feat({request['task_id']}): {request['task']['title']}\n\n"
+            f"Issue: #{request['issue_number']}"
         )
+        if request.get("plan_item"):
+            commit_message += f"\nPlan-Item: {request['plan_item']}"
+        if request.get("acceptance"):
+            commit_message += f"\nAcceptance: {', '.join(request['acceptance'])}"
+        run_checked(["git", "commit", "-m", commit_message], cwd=repo_dir)
     head = run_checked(["git", "rev-parse", "HEAD"], cwd=repo_dir).stdout.strip()
-    if head == start_head:
+    if head == start_head and not (remote_exists and request.get("allow_existing_head")):
         raise FleetError(f"{role} Agent 没有产生新提交")
-    if request.get("test_command"):
-        run_logged(
-            ["bash", "-lc", request["test_command"]],
-            cwd=repo_dir,
-            stdout_path=workspace / "tests.log",
-            stderr_path=workspace / "tests.stderr.log",
-            timeout=int(request["agent_timeout_seconds"]),
+    gate_timeout = int(request["agent_timeout_seconds"])
+    if (repo_dir / "pyproject.toml").exists():
+        run_gate_command("uv run ruff check .", repo_dir, workspace / "ruff.log", gate_timeout)
+    test_command = request.get("test_command")
+    if test_command or (repo_dir / "pyproject.toml").exists():
+        run_gate_command(
+            test_command or "uv run pytest -q",
+            repo_dir,
+            workspace / "tests.log",
+            gate_timeout,
         )
-    run_checked(["git", "push", "--set-upstream", "origin", branch], cwd=repo_dir, timeout=180)
+    push_cmd = ["git", "push", "--force-with-lease", "--set-upstream", "origin", branch]
+    push = subprocess.run(
+        push_cmd,
+        cwd=repo_dir,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+        env={**os.environ, "PATH": REMOTE_PATH},
+    )
+    if push.returncode != 0:
+        raise FleetError(f"{push.stderr.strip()}\n{push.stdout.strip()}")
+    usage = fleet_recovery.parse_kimi_usage(
+        (workspace / "implementation.jsonl").read_text(errors="replace")
+    )
     return {
         "branch": branch,
         "head_commit": head,
         "workspace": str(workspace),
         "role": role,
+        "usage": usage,
     }
 
 
@@ -745,6 +904,10 @@ PR：{request["pr_url"]}，基线分支：{request["base_branch"]}。
 审查 `git diff origin/{request["base_branch"]}...HEAD` 和必要的上下文代码，检查正确性、回归、
 安全性、契约一致性和测试。验证要求：{test_text}。
 只读代码和运行测试，不得修改候选代码、提交、push 或 merge。
+审查范围仅限代码逻辑、正确性、安全性、接口契约实现和测试质量。
+分支命名、PR 标题、PR 正文和已有 commit message 由平台统一管理，不得以此要求 REQUEST_CHANGES。
+Plan Coverage、Amplify 等非必需检查由平台处理，不要以它们的失败作为打回理由。
+请重点运行 pytest 与 ruff 验证代码本身。
 
 最终只输出 json 代码块：
 ```json
@@ -770,6 +933,8 @@ def run_review(request: dict[str, Any], config: dict[str, Any]) -> dict[str, Any
     )
     workspace.mkdir(parents=True, exist_ok=True, mode=0o700)
     repo_dir = workspace / "repo"
+    if repo_dir.exists():
+        shutil.rmtree(repo_dir)
     run_checked(
         [
             "git",
@@ -807,6 +972,14 @@ def run_review(request: dict[str, Any], config: dict[str, Any]) -> dict[str, Any
     if run_checked(["git", "status", "--porcelain"], cwd=repo_dir).stdout.strip():
         raise FleetError("Reviewer 修改了候选工作区，审查结果无效")
     review = parse_review((workspace / "review-output.txt").read_text(), request["head_commit"])
+    review["usage"] = {
+        "credits": fleet_recovery.parse_kiro_credits(
+            (workspace / "review-output.txt").read_text(errors="replace")
+            + (workspace / "review-stderr.log").read_text(errors="replace")
+        ),
+        "input_tokens": 0,
+        "output_tokens": 0,
+    }
     reviewer_config = config["roles"]["reviewer"]
     if reviewer_config.get("approval_token_file"):
         return review
@@ -951,12 +1124,23 @@ def verify_review(config: dict[str, Any], review: dict[str, Any], pr_url: str) -
         raise FleetError("未找到与候选 SHA 和结论一致的 GitHub 原生审查记录")
 
 
+def plan_metadata(issue_body: str) -> tuple[str | None, list[str]]:
+    match = re.search(r"\*\*Plan-Item\*\*[:：]\s*([A-Za-z0-9-]+)", issue_body or "")
+    plan_item = match.group(1) if match else None
+    acceptance = sorted(set(re.findall(r"\b[A-Z]+-\d+-AC\d+\b", issue_body or "")))
+    return plan_item, acceptance
+
+
 def create_pr(config: dict[str, Any], repo_dir: Path, request: dict[str, Any]) -> str:
     body = (
         f"{request['task']['goal']}\n\n"
         f"---\nIssue: #{request['issue_number']}\nTask: {request['task_id']}\n"
         f"Role: {request['role']}\nShared-Context-Base: {request['context']['base_commit']}"
     )
+    if request.get("plan_item"):
+        body += f"\nPlan-Item: {request['plan_item']}"
+    if request.get("acceptance"):
+        body += f"\nAcceptance: {', '.join(request['acceptance'])}"
     result = run_checked(
         [
             "gh",
@@ -991,11 +1175,13 @@ def merge_pull_request(
                 "--repo",
                 config["repository"],
                 "--json",
-                "state,headRefOid,mergeable",
+                "state,headRefOid,mergeable,mergeCommit",
             ],
             cwd=repo_dir,
         ).stdout
     )
+    if current["state"] == "MERGED" and current.get("mergeCommit"):
+        return current["mergeCommit"]["oid"]
     if current["state"] != "OPEN" or current["headRefOid"] != head_commit:
         raise FleetError("PR 状态或头提交在合并前发生变化")
     run_checked(
@@ -1023,6 +1209,54 @@ def merge_pull_request(
     return merged["mergeCommit"]["oid"]
 
 
+class StageStepFailure(RuntimeError):
+    def __init__(self, decision: fleet_recovery.RecoveryDecision, error: Exception, category: str):
+        super().__init__(str(error))
+        self.decision = decision
+        self.category = category
+
+
+def run_program_stage(stage_name: str, fn, on_incident=None) -> Any:
+    chain = fleet_recovery.default_recovery_chain()
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            return fn()
+        except fleet_recovery.BudgetExceededError:
+            raise
+        except Exception as error:
+            text = str(error)
+            category = fleet_recovery.classify_error(text)
+            decision = chain.decide(text, category, attempt)
+            if on_incident:
+                on_incident(stage_name, category, decision, text)
+            if decision.action == "retry_stage":
+                time.sleep(min(float(decision.delay_seconds), 30.0))
+                continue
+            raise StageStepFailure(decision, error, category) from error
+
+
+def pr_changed_files(config: dict[str, Any], pr_url: str) -> list[str]:
+    match = re.search(r"/pull/(\d+)", pr_url)
+    if not match:
+        return []
+    try:
+        result = run_checked(
+            [
+                "gh",
+                "api",
+                f"repos/{config['repository']}/pulls/{match.group(1)}/files?per_page=100",
+                "--jq",
+                ".[].filename",
+            ],
+            timeout=30,
+        )
+    except Exception:
+        return []
+    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
+
 def run_task(
     config: dict[str, Any],
     store: Store,
@@ -1035,86 +1269,243 @@ def run_task(
     context = json.loads(store.issue(issue_number)["context_json"])
     role = task_row["role"]
     branch = branch_name(issue_number, task_id)
-    feedback = task_row.get("feedback")
-    pr_url = task_row.get("pr_url")
-    max_rounds = int(config["review_rounds"])
+    plan_item, acceptance = plan_metadata(context.get("issue_body", ""))
+    max_rounds = min(int(config["review_rounds"]), 3)
     last_round = int(task_row["round"])
-    try:
-        for round_number in range(last_round + 1, max_rounds + 1):
-            store.update_task(
+
+    def merge_and_report(pr_url: str, head_commit: str) -> None:
+        merge_commit = merge_pull_request(config, repo_dir, pr_url, head_commit)
+        store.update_task(issue_number, task_id, status="merged", error=None)
+        store.event("task.merged", {"merge_commit": merge_commit}, issue_number, task_id)
+        comment_issue(
+            config,
+            issue_number,
+            f"✅ Task `{task_id}`（{role}）已合并：{pr_url}\nMerge commit: `{merge_commit}`",
+        )
+
+    initial_pr = task_row.get("pr_url")
+    initial_head = task_row.get("head_commit")
+    if initial_pr and initial_head:
+        try:
+            pr_state = json.loads(
+                run_checked(
+                    [
+                        "gh",
+                        "pr",
+                        "view",
+                        initial_pr,
+                        "--repo",
+                        config["repository"],
+                        "--json",
+                        "state,headRefOid",
+                    ],
+                    timeout=30,
+                ).stdout
+            )
+            if pr_state.get("state") == "OPEN" and pr_state.get("headRefOid") == initial_head:
+                verify_review(
+                    config,
+                    {"head_commit": initial_head, "native_state": "APPROVED"},
+                    initial_pr,
+                )
+                if ci_feedback(config, initial_pr, repo_dir) is None:
+                    merge_and_report(initial_pr, initial_head)
+                    return
+        except Exception as error:
+            store.record_incident(
                 issue_number,
                 task_id,
-                status="running",
-                round=round_number,
-                error=None,
-                feedback=feedback,
+                "resume_check_skipped",
+                "continue_normal_flow",
+                fleet_recovery.signature_of(str(error)),
+                str(error)[:300],
             )
-            store.event("task.implementing", {"round": round_number}, issue_number, task_id)
-            request = {
-                "repository": config["repository"],
-                "base_branch": config["base_branch"],
-                "issue_number": issue_number,
-                "task_id": task_id,
-                "role": role,
-                "task": task,
-                "context": context,
-                "branch": branch,
-                "round": round_number,
-                "feedback": feedback,
-                "test_command": task.get("test_command"),
-                "agent_timeout_seconds": config["agent_timeout_seconds"],
-            }
-            target_role = role
-            target_script = shlex.quote(str(remote_script(config, target_role)))
-            implemented = json.loads(
-                run_checked(
-                    ssh_to_role(config, target_role)
-                    + [f"python3.12 {target_script} remote-implement"],
+
+    def execute_round(round_number: int, current_feedback: str | None, pr_url: str | None):
+        store.update_task(
+            issue_number,
+            task_id,
+            status="running",
+            round=round_number,
+            error=None,
+            feedback=current_feedback,
+        )
+        store.event("task.implementing", {"round": round_number}, issue_number, task_id)
+        request = {
+            "repository": config["repository"],
+            "base_branch": config["base_branch"],
+            "issue_number": issue_number,
+            "task_id": task_id,
+            "role": role,
+            "task": task,
+            "context": context,
+            "branch": branch,
+            "round": round_number,
+            "feedback": current_feedback,
+            "test_command": task.get("test_command"),
+            "agent_timeout_seconds": config["agent_timeout_seconds"],
+            "allow_existing_head": bool(pr_url),
+            "plan_item": plan_item,
+            "acceptance": acceptance,
+        }
+        memo: dict[str, Any] = {}
+
+        def implement_once():
+            if "implemented" not in memo:
+                check_issue_budget(store, config, issue_number)
+                target_script = shlex.quote(str(remote_script(config, role)))
+                raw = run_checked(
+                    ssh_to_role(config, role) + [f"python3.12 {target_script} remote-implement"],
                     input_text=json.dumps(request),
                     timeout=int(config["agent_timeout_seconds"]) + 300,
-                )
-                .stdout.strip()
-                .splitlines()[-1]
-            )
-            head_commit = implemented["head_commit"]
+                ).stdout.strip()
+                parsed = json.loads(raw.splitlines()[-1])
+                store.record_budget(issue_number, role, parsed.get("usage") or {})
+                memo["implemented"] = parsed
+            return memo["implemented"]
+
+        def ensure_pr(head_commit: str) -> str:
+            nonlocal pr_url
             if not pr_url:
-                pr_url = create_pr(config, repo_dir, request)
+                found = run_checked(
+                    [
+                        "gh",
+                        "pr",
+                        "list",
+                        "--repo",
+                        config["repository"],
+                        "--head",
+                        branch,
+                        "--state",
+                        "open",
+                        "--limit",
+                        "1",
+                        "--json",
+                        "url",
+                        "--jq",
+                        ".[0].url",
+                    ],
+                    timeout=30,
+                ).stdout.strip()
+                pr_url = found or create_pr(config, repo_dir, request)
             store.update_task(issue_number, task_id, pr_url=pr_url, head_commit=head_commit)
-            review_request = {**request, "pr_url": pr_url, "head_commit": head_commit}
-            review_script = shlex.quote(str(remote_script(config, "reviewer")))
-            review_output = run_checked(
-                ssh_to_role(config, "reviewer") + [f"python3.12 {review_script} remote-review"],
-                input_text=json.dumps(review_request),
-                timeout=int(config["agent_timeout_seconds"]) + 300,
-            ).stdout.strip()
-            review = parse_review(review_output, head_commit)
-            review = submit_github_review(config, review, pr_url)
-            verify_review(config, review, pr_url)
-            store.event("review.completed", review, issue_number, task_id)
-            feedback_text = json.dumps(
-                {k: v for k, v in review.items() if k != "raw_output"}, ensure_ascii=False, indent=2
+            return pr_url
+
+        def review_once(head_commit: str):
+            if "review" not in memo:
+                check_issue_budget(store, config, issue_number)
+                review_script = shlex.quote(str(remote_script(config, "reviewer")))
+                review_req = {**request, "pr_url": pr_url, "head_commit": head_commit}
+                raw = run_checked(
+                    ssh_to_role(config, "reviewer") + [f"python3.12 {review_script} remote-review"],
+                    input_text=json.dumps(review_req),
+                    timeout=int(config["agent_timeout_seconds"]) + 300,
+                ).stdout.strip()
+                parsed = parse_review(raw, head_commit)
+                parsed = review_filter(parsed, config, pr_url)
+                store.record_budget(issue_number, "reviewer", parsed.get("usage") or {})
+                memo["review"] = parsed
+            return memo["review"]
+
+        def on_incident(stage, category, decision, error):
+            store.record_incident(
+                issue_number,
+                task_id,
+                category,
+                decision.action,
+                fleet_recovery.signature_of(error),
+                error[:800],
             )
-            if review["verdict"] == "APPROVE":
-                ci_review = ci_feedback(config, pr_url, repo_dir)
-                if ci_review is None:
-                    merge_commit = merge_pull_request(config, repo_dir, pr_url, head_commit)
-                    store.update_task(issue_number, task_id, status="merged", error=None)
-                    store.event(
-                        "task.merged", {"merge_commit": merge_commit}, issue_number, task_id
-                    )
-                    message = (
-                        f"✅ Task `{task_id}`（{role}）已合并：{pr_url}\n"
-                        f"Merge commit: `{merge_commit}`"
-                    )
-                    comment_issue(config, issue_number, message)
-                    return
-                feedback_text = json.dumps(ci_review, ensure_ascii=False, indent=2)
-            feedback = feedback_text
-            store.update_task(issue_number, task_id, status="pending", feedback=feedback)
-        store.update_task(issue_number, task_id, status="failed", error="达到最大审查轮次仍未通过")
-    except Exception as error:
-        store.update_task(issue_number, task_id, status="failed", error=str(error))
-        store.event("task.failed", {"error": str(error)}, issue_number, task_id)
+            store.event(
+                "task.stage_recovery",
+                {
+                    "stage": stage,
+                    "category": category,
+                    "action": decision.action,
+                    "reason": decision.reason,
+                    "error": error[:400],
+                },
+                issue_number,
+                task_id,
+            )
+
+        done = run_program_stage("implement", implement_once, on_incident)
+        head_commit = done["head_commit"]
+        current_pr = run_program_stage(
+            "ensure_pr", lambda head=head_commit: ensure_pr(head), on_incident
+        )
+        current_review = run_program_stage(
+            "review", lambda head=head_commit: review_once(head), on_incident
+        )
+        store.event("review.completed", current_review, issue_number, task_id)
+
+        if current_review["verdict"] == "APPROVE":
+
+            def publish_and_verify() -> None:
+                submit_github_review(config, current_review, current_pr)
+                verify_review(config, current_review, current_pr)
+
+            run_program_stage("publish_review", publish_and_verify, on_incident)
+            ci_failure = run_program_stage(
+                "ci", lambda: ci_feedback(config, current_pr, repo_dir), on_incident
+            )
+            if ci_failure is None:
+                run_program_stage(
+                    "merge", lambda: merge_and_report(current_pr, head_commit), on_incident
+                )
+                return "merged", None
+            next_feedback = (
+                "必需 CI 失败，请修复导致失败的代码或测试：\n"
+                + json.dumps(ci_failure, ensure_ascii=False)[:2500]
+            )
+            return "retry", next_feedback
+
+        review_feedback = {
+            key: value
+            for key, value in current_review.items()
+            if key not in ("raw_output", "usage")
+        }
+        next_feedback = (
+            "审查提出代码修改意见（无需修改分支名、PR 标题正文或 commit 历史格式）：\n"
+            + json.dumps(review_feedback, ensure_ascii=False, indent=2)[:3000]
+        )
+        return "retry", next_feedback
+
+    def review_filter(parsed, current_config, current_pr):
+        return fleet_recovery.filter_review(parsed, pr_changed_files(current_config, current_pr))
+
+    feedback = task_row.get("feedback")
+    pr_url = initial_pr
+    for round_number in range(last_round + 1, max_rounds + 1):
+        store.event("task.round_start", {"round": round_number}, issue_number, task_id)
+        try:
+            outcome, next_feedback = execute_round(round_number, feedback, pr_url)
+        except fleet_recovery.BudgetExceededError as error:
+            error_message = f"BUDGET_EXCEEDED: {error}"[:1500]
+            store.update_task(issue_number, task_id, status="failed", error=error_message)
+            store.event("task.failed", {"error": error_message}, issue_number, task_id)
+            raise fleet_recovery.BudgetExceededError(error_message) from error
+        except StageStepFailure as failure:
+            if failure.decision.action == "halt":
+                error_message = f"BUDGET_EXCEEDED: {failure.decision.reason}"[:1500]
+                store.update_task(issue_number, task_id, status="failed", error=error_message)
+                raise fleet_recovery.BudgetExceededError(error_message) from failure
+            if failure.decision.action == "agent_feedback":
+                feedback = failure.decision.feedback[:3000]
+                store.update_task(issue_number, task_id, status="pending", feedback=feedback)
+                continue
+            error_message = str(failure)[:1500]
+            store.update_task(issue_number, task_id, status="failed", error=error_message)
+            store.event("task.failed", {"error": error_message}, issue_number, task_id)
+            raise FleetError(f"任务 {task_id} 经程序恢复后仍失败：{error_message}") from failure
+        if outcome == "merged":
+            return
+        feedback = next_feedback
+        store.update_task(issue_number, task_id, status="pending", feedback=feedback)
+
+    error_message = f"达到最大执行/审查轮次（{max_rounds}）仍未通过"
+    store.update_task(issue_number, task_id, status="failed", error=error_message)
+    store.event("task.failed", {"error": error_message}, issue_number, task_id)
 
 
 def ssh_to_role(config: dict[str, Any], role: str) -> list[str]:
@@ -1389,10 +1780,31 @@ def local_ssh(config: dict[str, Any], role: str) -> list[str]:
 
 
 def deploy(config: dict[str, Any], config_path: str | None, roles: list[str] | None = None) -> None:
-    script_data = Path(__file__).read_bytes()
+    script_path = Path(__file__).resolve()
+    script_data = script_path.read_bytes()
+    recovery_path = script_path.parent / "fleet_recovery.py"
+    recovery_data = recovery_path.read_bytes() if recovery_path.exists() else b""
     resolved_config = Path(config_path).expanduser() if config_path else local_config_path()
     config_data = resolved_config.read_bytes()
-    for role in roles or sorted(ROLE_NAMES):
+    selected_roles = roles or sorted(ROLE_NAMES)
+
+    # Ship helper module before main script so workers never import a missing dependency.
+    if recovery_data:
+        for role in selected_roles:
+            target = (
+                Path(config["roles"][role]["home"]) / ".local/lib/agentscompare/fleet_recovery.py"
+            )
+            process = subprocess.run(
+                local_ssh(config, role)
+                + [f"install -D -m 0755 /dev/stdin {shlex.quote(str(target))}"],
+                input=recovery_data,
+                capture_output=True,
+                check=False,
+            )
+            if process.returncode != 0:
+                raise FleetError(process.stderr.decode(errors="replace"))
+
+    for role in selected_roles:
         script_target = remote_script(config, role)
         config_target = remote_config_path(role, config)
         for content, target, mode in (
@@ -1459,7 +1871,7 @@ def setup_role_ssh(config: dict[str, Any], roles: list[str] | None = None) -> No
             "key = sys.stdin.read().strip()\n"
             "p = pathlib.Path.home() / '.ssh' / 'authorized_keys'\n"
             "p.parent.mkdir(mode=0o700, exist_ok=True)\n"
-            'entry = \'no-agent-forwarding,no-port-forwarding,'
+            "entry = 'no-agent-forwarding,no-port-forwarding,"
             "no-X11-forwarding,no-pty ' + key\n"
             "lines = p.read_text().splitlines() if p.exists() else []\n"
             "lines.append(entry) if key not in '\\n'.join(lines) else None\n"
