@@ -6,20 +6,25 @@
 from __future__ import annotations
 
 import sys
+from dataclasses import asdict
+from pathlib import Path
 from typing import NoReturn
 
 import typer
 import typer.main
 
-from agentscompare import __version__, paths
+from agentscompare import __version__, paths, store
 from agentscompare.errors import AgentsCompareError
 from agentscompare.output import emit_error, emit_ok
+from agentscompare.projects import register_project
 
 app = typer.Typer(
     name="agentscompare",
     help="AgentsCompare：Coding Agent 评测与协同平台（阶段 A 开发中）。",
     add_completion=False,
 )
+project_app = typer.Typer(help="管理被评测项目。")
+app.add_typer(project_app, name="project")
 
 
 @app.callback(invoke_without_command=True)
@@ -50,6 +55,24 @@ def show_paths(ctx: typer.Context) -> None:
         "runtime": str(paths.runtime_root()),
         "sandbox_root": str(paths.sandbox_root()),
     }
+    if ctx.obj["json"]:
+        emit_ok(data)
+    else:
+        for key, value in data.items():
+            typer.echo(f"{key}: {value}")
+
+
+@project_app.command("add")
+def add_project(ctx: typer.Context, path: Path) -> None:
+    """登记 projects/ 下的独立 Git 仓库。"""
+    conn = store.connect(store.default_db_path())
+    try:
+        store.migrate(conn)
+        record = register_project(conn, path)
+    finally:
+        conn.close()
+
+    data = asdict(record)
     if ctx.obj["json"]:
         emit_ok(data)
     else:
