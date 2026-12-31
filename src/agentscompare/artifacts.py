@@ -184,6 +184,14 @@ def _fsync_directory(path: Path) -> None:
         os.close(fd)
 
 
+def _temporary_path(target: Path) -> Path:
+    random = uuid.uuid4().hex
+    name = f".{target.name}.{random}.tmp"
+    if len(os.fsencode(name)) > os.pathconf(target.parent, "PC_NAME_MAX"):
+        name = f".{random}.tmp"
+    return target.parent / name
+
+
 def write_artifact(
     conn: sqlite3.Connection,
     run_id: str,
@@ -205,7 +213,7 @@ def write_artifact(
         raise AgentsCompareError("artifact_exists", f"产物已存在：{target}")
     _create_parent_directories(directory, relative)
 
-    temporary = target.parent / f".{uuid.uuid4().hex}.tmp"
+    temporary = _temporary_path(target)
     fd = -1
     published = False
     record = None
@@ -222,12 +230,14 @@ def write_artifact(
             os.fsync(stream.fileno())
 
         try:
-            # 硬链接发布可避免同名并发写入覆盖证据；运行时目录需支持硬链接。
+            # 先占用目标名，再重命名同一文件，避免同名并发写入覆盖证据。
             os.link(temporary, target)
         except FileExistsError as exc:
             raise AgentsCompareError("artifact_exists", f"产物已存在：{target}") from exc
         published = True
-        temporary.unlink()
+        os.replace(temporary, target)
+        # 同一 inode 的重命名在 POSIX 上可以是空操作，仍需删除临时目录项。
+        temporary.unlink(missing_ok=True)
         _fsync_directory(target.parent)
         record = _new_record(run_id, relative, kind, target)
         with transaction(conn):

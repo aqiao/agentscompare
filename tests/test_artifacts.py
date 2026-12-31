@@ -120,7 +120,11 @@ def assert_record_matches_file(conn, runtime_dir, record, content):
 
 @pytest.mark.plan("A-02-AC1")
 def test_interrupted_iterator_leaves_no_target_temp_or_record(db, runtime_dir):
+    temporary_names = []
+
     def chunks():
+        directory = runtime_dir / "runs" / "run-1"
+        temporary_names.extend(path.name for path in directory.glob(".*.tmp"))
         yield b"first chunk"
         raise RuntimeError("interrupted")
 
@@ -128,6 +132,9 @@ def test_interrupted_iterator_leaves_no_target_temp_or_record(db, runtime_dir):
         write_artifact(db, "run-1", "output.log", chunks(), "raw_log", runtime_dir=runtime_dir)
 
     directory = runtime_dir / "runs" / "run-1"
+    assert len(temporary_names) == 1
+    assert temporary_names[0].startswith(".output.log.")
+    assert temporary_names[0].endswith(".tmp")
     assert not (directory / "output.log").exists()
     assert list(directory.glob(".*.tmp")) == []
     assert db.execute("SELECT COUNT(*) FROM artifact").fetchone()[0] == 0
@@ -243,6 +250,24 @@ def test_interrupt_after_link_removes_unregistered_target(db, runtime_dir, monke
         raise KeyboardInterrupt
 
     monkeypatch.setattr(artifacts.os, "link", interrupt_after_link)
+    with pytest.raises(KeyboardInterrupt):
+        write_artifact(db, "run-1", "output.log", b"content", "raw_log", runtime_dir=runtime_dir)
+
+    directory = runtime_dir / "runs" / "run-1"
+    assert not (directory / "output.log").exists()
+    assert list(directory.glob(".*.tmp")) == []
+    assert db.execute("SELECT COUNT(*) FROM artifact").fetchone()[0] == 0
+
+
+@pytest.mark.plan("A-02-AC1")
+def test_interrupt_after_replace_removes_unregistered_target(db, runtime_dir, monkeypatch):
+    real_replace = os.replace
+
+    def interrupt_after_replace(source, destination):
+        real_replace(source, destination)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(artifacts.os, "replace", interrupt_after_replace)
     with pytest.raises(KeyboardInterrupt):
         write_artifact(db, "run-1", "output.log", b"content", "raw_log", runtime_dir=runtime_dir)
 
