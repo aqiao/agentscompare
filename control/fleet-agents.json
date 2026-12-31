@@ -1,0 +1,66 @@
+{
+  "repository": "aqiao/agentscompare",
+  "base_branch": "main",
+  "identity_file": "/Users/aqiao/Work/Resources/KeyPair/dwlle/dwlle-ac-virginia.pem",
+  "controller_ssh_key": "/home/ec2-user/.ssh/agentscompare_fleet",
+  "issue_label": "agentscompare-task",
+  "done_label": "agentscompare-done",
+  "required_checks": [
+    "Lint (ruff)",
+    "Test (pytest)"
+  ],
+  "review_rounds": 3,
+  "max_parallel_issues": 2,
+  "max_parallel_tasks": 2,
+  "poll_seconds": 20,
+  "agent_timeout_seconds": 7200,
+  "checks_timeout_seconds": 3600,
+  "checks_poll_seconds": 20,
+  "roles": {
+    "controller": {
+      "target": "ec2-user@52.20.103.161",
+      "home": "/home/ec2-user",
+      "cli": "kiro",
+      "model": "claude-opus-5.5",
+      "github_user": "dwlle-ac-controller[bot]",
+      "app_id": 6462896,
+      "client_id": "Iv23lioZlQkKRHP8uUKt",
+      "installation_id": 199342629
+    },
+    "frontend": {
+      "target": "ec2-user@98.80.164.10",
+      "ssh_target": "ec2-user@172.31.17.23",
+      "home": "/home/ec2-user",
+      "cli": "kimi",
+      "model": "kimi-code/k3.2-flash",
+      "github_user": "dwlle-ac-dev[bot]",
+      "app_id": 6462782,
+      "client_id": "Iv23lizqkMzIuI9l4Day",
+      "installation_id": 199342893
+    },
+    "backend": {
+      "target": "ec2-user@100.25.128.183",
+      "ssh_target": "ec2-user@172.31.29.133",
+      "home": "/home/ec2-user",
+      "cli": "kimi",
+      "model": "kimi-code/k3.1-pro",
+      "github_user": "dwlle-ac-dev[bot]",
+      "app_id": 6462782,
+      "client_id": "Iv23lizqkMzIuI9l4Day",
+      "installation_id": 199342893
+    },
+    "reviewer": {
+      "target": "ec2-user@23.21.178.61",
+      "ssh_target": "ec2-user@172.31.16.221",
+      "home": "/home/ec2-user",
+      "cli": "kiro",
+      "model": "claude-sonnet-5.6",
+      "github_user": "dwlle-ac-reviewer[bot]",
+      "app_id": 6462961,
+      "client_id": "Iv23li5iGOGBqEMzIMsr",
+      "installation_id": 199343013,
+      "approval_github_user": "jjhe369",
+      "approval_token_file": "/home/ec2-user/.config/agentscompare/reviewer-approval.pat"
+    }
+  }
+}
