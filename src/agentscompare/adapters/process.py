@@ -7,8 +7,10 @@ import os
 import signal
 import subprocess
 import tempfile
+import threading
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Self
@@ -97,7 +99,111 @@ def _process_group_exists(pgid: int) -> bool:
     return True
 
 
-class SubprocessAgentProcess:
+def _iter_stdout_file(
+    path: Path,
+    pgid: int,
+    stop: threading.Event,
+    initial_offset: int = 0,
+    leader_poll: Callable[[], int | None] | None = None,
+) -> Iterator[bytes]:
+    try:
+        stream = path.open("rb")
+    except FileNotFoundError:
+        return
+    with stream:
+        stream.seek(initial_offset)
+        pending = bytearray()
+        while not stop.is_set():
+            if leader_poll is not None:
+                leader_poll()
+            group_exists = _process_group_exists(pgid)
+            chunk = stream.read(64 * 1024)
+            if chunk:
+                start = 0
+                while True:
+                    end = chunk.find(b"\n", start)
+                    if end < 0:
+                        break
+                    pending.extend(chunk[start:end])
+                    yield bytes(pending)
+                    pending.clear()
+                    start = end + 1
+                pending.extend(chunk[start:])
+                continue
+            if group_exists:
+                stop.wait(0.05)
+                continue
+            break
+        if pending and not stop.is_set():
+            yield bytes(pending)
+
+
+class _ProcessGroupProcess:
+    prepared: PreparedRun
+    pid: int
+    pgid: int
+    started_at: str
+    _exit_written: bool
+    _cancelled: bool
+    _cancel_reason: str | None
+    _stdout_stop: threading.Event
+
+    def poll(self) -> int | None:
+        raise NotImplementedError
+
+    def wait(self, timeout: float | None = None) -> int | None:
+        raise NotImplementedError
+
+    def _record_exit(self) -> None:
+        raise NotImplementedError
+
+    def _cancel_exit_code(self, returncode: int | None) -> int | None:
+        return returncode
+
+    def stop_stdout(self) -> None:
+        self._stdout_stop.set()
+
+    def terminate_group(self, reason: str, grace_seconds: float = 5.0) -> CancelResult:
+        requested_at = _utc_now()
+        already_exited = self.poll() is not None
+        if already_exited:
+            self._record_exit()
+        else:
+            self._cancelled = True
+            self._cancel_reason = reason
+
+        signal_sent = None
+        if _process_group_exists(self.pgid):
+            signal_sent = "SIGTERM"
+            try:
+                os.killpg(self.pgid, signal.SIGTERM)
+            except ProcessLookupError:
+                signal_sent = None
+
+        deadline = time.monotonic() + grace_seconds
+        while _process_group_exists(self.pgid) and time.monotonic() < deadline:
+            self.poll()
+            time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
+
+        if _process_group_exists(self.pgid):
+            try:
+                os.killpg(self.pgid, signal.SIGKILL)
+                signal_sent = "SIGKILL"
+            except ProcessLookupError:
+                pass
+
+        returncode = self.wait()
+        self._record_exit()
+        return CancelResult(
+            reason=reason,
+            requested_at=requested_at,
+            signal_sent=signal_sent,
+            already_exited=already_exited,
+            exit_code=self._cancel_exit_code(returncode),
+        )
+
+
+class SubprocessAgentProcess(_ProcessGroupProcess):
     """在独立进程组中运行并记录完整控制文件的 Agent 进程。"""
 
     def __init__(
@@ -118,25 +224,34 @@ class SubprocessAgentProcess:
         self._exit_written = False
         self._cancelled = False
         self._cancel_reason: str | None = None
+        self._stdout_stop = threading.Event()
 
     @classmethod
     def spawn(cls, prepared: PreparedRun) -> Self:
         started_at = _utc_now()
         started_monotonic = time.monotonic()
         try:
-            descriptor = os.open(
-                prepared.control_dir / "stderr.log",
-                os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
-                0o600,
-            )
-            with os.fdopen(descriptor, "wb") as stderr:
-                (prepared.control_dir / "stderr.log").chmod(0o600)
+            with ExitStack() as streams:
+                stdout_descriptor = os.open(
+                    prepared.control_dir / "stdout.log",
+                    os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_TRUNC,
+                    0o600,
+                )
+                stdout = streams.enter_context(os.fdopen(stdout_descriptor, "wb"))
+                stderr_descriptor = os.open(
+                    prepared.control_dir / "stderr.log",
+                    os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_TRUNC,
+                    0o600,
+                )
+                stderr = streams.enter_context(os.fdopen(stderr_descriptor, "wb"))
+                os.fchmod(stdout.fileno(), 0o600)
+                os.fchmod(stderr.fileno(), 0o600)
                 process = subprocess.Popen(
                     prepared.argv,
                     cwd=prepared.cwd,
                     env=dict(prepared.env),
                     stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
+                    stdout=stdout,
                     stderr=stderr,
                     start_new_session=True,
                 )
@@ -182,8 +297,6 @@ class SubprocessAgentProcess:
             except ProcessLookupError:
                 pass
             process.wait()
-            if process.stdout is not None:
-                process.stdout.close()
             raise
         return instance
 
@@ -212,49 +325,75 @@ class SubprocessAgentProcess:
         return returncode
 
     def iter_stdout_lines(self) -> Iterator[bytes]:
-        if self._process.stdout is None:
-            return
-        with self._process.stdout as stdout:
-            for line in stdout:
-                yield line.removesuffix(b"\n")
+        yield from _iter_stdout_file(
+            self.prepared.control_dir / "stdout.log",
+            self.pgid,
+            self._stdout_stop,
+            leader_poll=self.poll,
+        )
 
-    def terminate_group(self, reason: str, grace_seconds: float = 5.0) -> CancelResult:
-        requested_at = _utc_now()
-        already_exited = self.poll() is not None
-        if already_exited:
-            self._record_exit()
-        else:
-            self._cancelled = True
-            self._cancel_reason = reason
 
-        signal_sent = None
+class AttachedAgentProcess(_ProcessGroupProcess):
+    """附加到既有进程组；无法取得组长真实退出码。"""
+
+    def __init__(
+        self,
+        prepared: PreparedRun,
+        pid: int,
+        pgid: int,
+        started_at: str,
+        *,
+        stdout_offset: int = 0,
+    ) -> None:
+        self.prepared = prepared
+        self.pid = pid
+        self.pgid = pgid
+        self.started_at = started_at
+        self._stdout_offset = stdout_offset
+        self._exit_written = False
+        self._cancelled = False
+        self._cancel_reason: str | None = None
+        self._stdout_stop = threading.Event()
+
+    def poll(self) -> int | None:
         if _process_group_exists(self.pgid):
-            signal_sent = "SIGTERM"
-            try:
-                os.killpg(self.pgid, signal.SIGTERM)
-            except ProcessLookupError:
-                signal_sent = None
-
-        deadline = time.monotonic() + grace_seconds
-        while _process_group_exists(self.pgid) and time.monotonic() < deadline:
-            self.poll()
-            time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
-
-        if _process_group_exists(self.pgid):
-            try:
-                os.killpg(self.pgid, signal.SIGKILL)
-                signal_sent = "SIGKILL"
-            except ProcessLookupError:
-                pass
-
-        returncode = self._process.wait()
+            return None
         self._record_exit()
-        return CancelResult(
-            reason=reason,
-            requested_at=requested_at,
-            signal_sent=signal_sent,
-            already_exited=already_exited,
-            exit_code=returncode,
+        return 0
+
+    def _record_exit(self) -> None:
+        if self._exit_written or _process_group_exists(self.pgid):
+            return
+        if (self.prepared.control_dir / "exit.json").exists():
+            self._exit_written = True
+            return
+        _write_exit(
+            self.prepared,
+            exit_code=None,
+            signal_number=None,
+            cancelled=self._cancelled,
+            cancel_reason=self._cancel_reason,
+        )
+        self._exit_written = True
+
+    def wait(self, timeout: float | None = None) -> int | None:
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while _process_group_exists(self.pgid):
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
+            time.sleep(0.02)
+        self._record_exit()
+        return 0
+
+    def _cancel_exit_code(self, returncode: int | None) -> int | None:
+        return None
+
+    def iter_stdout_lines(self) -> Iterator[bytes]:
+        yield from _iter_stdout_file(
+            self.prepared.control_dir / "stdout.log",
+            self.pgid,
+            self._stdout_stop,
+            self._stdout_offset,
         )
 
 
@@ -328,4 +467,4 @@ def collect_from_control_dir(
     )
 
 
-__all__ = ["SubprocessAgentProcess", "collect_from_control_dir"]
+__all__ = ["AttachedAgentProcess", "SubprocessAgentProcess", "collect_from_control_dir"]

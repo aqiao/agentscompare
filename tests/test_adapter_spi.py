@@ -411,8 +411,7 @@ def test_subprocess_metadata_failure_kills_spawned_process(monkeypatch, tmp_path
 
     process = created[0]
     assert process.returncode == -signal.SIGKILL
-    assert process.stdout is not None
-    assert process.stdout.closed
+    assert process.stdout is None
     with pytest.raises(ProcessLookupError):
         os.killpg(process.pid, 0)
 
