@@ -1,0 +1,293 @@
+import hashlib
+import json
+import stat
+
+import pytest
+
+from agentscompare.errors import AgentsCompareError
+from agentscompare.events import (
+    DEFAULT_CONVERTER,
+    EventRecorder,
+    RegenerateResult,
+    parse_envelope_line,
+    regenerate_events,
+    serialize_envelope,
+)
+from agentscompare.store import connect, migrate
+
+RECEIVED_AT = "2026-12-31T00:00:00+00:00"
+
+
+@pytest.fixture
+def db(tmp_path):
+    conn = connect(tmp_path / "state.db")
+    migrate(conn)
+    seed_run(conn)
+    yield conn
+    conn.close()
+
+
+@pytest.fixture
+def runtime_dir(tmp_path):
+    return tmp_path / "runtime"
+
+
+def insert(conn, table, **values):
+    columns = ", ".join(values)
+    placeholders = ", ".join("?" for _ in values)
+    conn.execute(
+        f"INSERT INTO {table} ({columns}) VALUES ({placeholders})", tuple(values.values())
+    )
+
+
+def seed_run(conn, run_id="run-1"):
+    insert(
+        conn,
+        "project",
+        id="p1",
+        name="demo",
+        repo_path="/x/p1",
+        default_branch="main",
+        created_at="2026-12-16T00:00:00Z",
+    )
+    insert(
+        conn,
+        "requirement",
+        id="r1",
+        version=1,
+        project_id="p1",
+        title="R",
+        spec_path="r.yaml",
+        spec_hash="h",
+        acceptance_spec="[]",
+        status="draft",
+        created_at="2026-12-16T00:00:00Z",
+    )
+    insert(
+        conn,
+        "task",
+        id="t1",
+        version=1,
+        requirement_id="r1",
+        requirement_version=1,
+        title="T",
+        goal="g",
+        non_goals="[]",
+        base_commit="abc",
+        depends_on="[]",
+        acceptance_spec="[]",
+        verification_spec="{}",
+        task_class="feature",
+        size_class="S",
+        comparison_grade=0,
+        budget_spec="{}",
+        status="draft",
+        created_at="2026-12-16T00:00:00Z",
+    )
+    insert(
+        conn,
+        "run",
+        id=run_id,
+        task_id="t1",
+        task_version=1,
+        project_id="p1",
+        base_commit="abc",
+        agent_type="kimi",
+        lifecycle_stage="implementation",
+        isolation_level="L1",
+        status="created",
+        created_at="2026-12-16T00:00:00Z",
+    )
+
+
+def event_rows(conn):
+    return [
+        dict(row)
+        for row in conn.execute("SELECT * FROM event WHERE run_id = 'run-1' ORDER BY sequence")
+    ]
+
+
+def event_file_rows(path):
+    data = path.read_bytes()
+    return [parse_envelope_line(line) for line in data.split(b"\n")[:-1]] if data else []
+
+
+def make_envelope(sequence, value="event"):
+    return {
+        "run_id": "run-1",
+        "sequence": sequence,
+        "timestamp": RECEIVED_AT,
+        "event_type": "agent.message",
+        "payload": {"value": value},
+        "raw_artifact_ref": None,
+    }
+
+
+@pytest.mark.plan("A-07-AC1")
+def test_sequences_are_contiguous_and_repeated_appends_are_idempotent(db, runtime_dir):
+    with EventRecorder(db, "run-1", runtime_dir=runtime_dir) as recorder:
+        first = recorder.record_raw_line(b'{"value":1}', received_at=RECEIVED_AT)
+        assert recorder.record_raw_line(b" \r", received_at=RECEIVED_AT) == []
+        second = recorder.record_raw_line(b'{"value":2}', received_at=RECEIVED_AT)
+        batch = first + second
+
+        assert [event["sequence"] for event in batch] == [1, 2]
+        assert [row["sequence"] for row in event_rows(db)] == [1, 2]
+        events_path = runtime_dir / "runs" / "run-1" / "events.jsonl"
+        assert [event["sequence"] for event in event_file_rows(events_path)] == [1, 2]
+
+        original_bytes = events_path.read_bytes()
+        original_rows = event_rows(db)
+        recorder.append_events(batch)
+        recorder.append_events(batch)
+
+        assert events_path.read_bytes() == original_bytes
+        assert event_rows(db) == original_rows
+
+        conflict = dict(first[0])
+        conflict["payload"] = {"data": {"value": "changed"}}
+        with pytest.raises(AgentsCompareError) as conflict_info:
+            recorder.append_events([conflict])
+        assert conflict_info.value.code == "event_conflict"
+
+        with pytest.raises(AgentsCompareError) as gap_info:
+            recorder.append_events([make_envelope(4)])
+        assert gap_info.value.code == "event_sequence_gap"
+        assert events_path.read_bytes() == original_bytes
+        assert event_rows(db) == original_rows
+
+
+@pytest.mark.plan("A-07-AC1")
+def test_reopen_restores_sequence_and_repairs_missing_sqlite_index(db, runtime_dir):
+    with EventRecorder(db, "run-1", runtime_dir=runtime_dir) as recorder:
+        recorder.record_raw_line(b'{"value":1}', received_at=RECEIVED_AT)
+        recorder.record_raw_line(b'{"value":2}', received_at=RECEIVED_AT)
+
+    db.execute("DELETE FROM event WHERE run_id = 'run-1' AND sequence = 2")
+    assert [row["sequence"] for row in event_rows(db)] == [1]
+
+    with EventRecorder(db, "run-1", runtime_dir=runtime_dir) as recorder:
+        assert [row["sequence"] for row in event_rows(db)] == [1, 2]
+        third = recorder.record_raw_line(b'{"value":3}', received_at=RECEIVED_AT)
+        assert [event["sequence"] for event in third] == [3]
+
+    rows = event_rows(db)
+    assert [row["sequence"] for row in rows] == [1, 2, 3]
+    assert json.loads(rows[-1]["payload"]) == {"data": {"value": 3}}
+
+
+@pytest.mark.plan("A-07-AC2")
+def test_regeneration_is_byte_stable_and_rebuilds_sqlite(db, runtime_dir):
+    lines = [
+        (b'{"value":1}', "2026-12-31T00:00:01+00:00"),
+        (b"{broken", "2026-12-31T00:00:02+00:00"),
+        (b'{"secret":"\xff"}\r', "2026-12-31T00:00:03+00:00"),
+        (b" \r", "2026-12-31T00:00:04+00:00"),
+        ('{"text":"你好"}'.encode(), "2026-12-31T00:00:05+00:00"),
+    ]
+    with EventRecorder(db, "run-1", runtime_dir=runtime_dir) as recorder:
+        for data, received_at in lines:
+            recorder.record_raw_line(data, received_at=received_at)
+
+    directory = runtime_dir / "runs" / "run-1"
+    events_path = directory / "events.jsonl"
+    original_bytes = events_path.read_bytes()
+    original_rows = event_rows(db)
+    events_path.unlink()
+
+    result = regenerate_events(db, "run-1", runtime_dir=runtime_dir)
+
+    assert result == RegenerateResult(
+        converter=DEFAULT_CONVERTER,
+        converter_version="1",
+        event_count=4,
+        sha256=hashlib.sha256(original_bytes).hexdigest(),
+    )
+    assert events_path.read_bytes() == original_bytes
+    assert event_rows(db) == original_rows
+    conversion = db.execute(
+        "SELECT * FROM event_conversion WHERE run_id = 'run-1'"
+    ).fetchone()
+    assert conversion["converter"] == DEFAULT_CONVERTER
+    assert conversion["converter_version"] == "1"
+    assert conversion["event_count"] == 4
+    assert conversion["events_sha256"] == result.sha256
+
+    with pytest.raises(AgentsCompareError) as exists_info:
+        regenerate_events(db, "run-1", runtime_dir=runtime_dir)
+    assert exists_info.value.code == "events_exist"
+
+    replaced = regenerate_events(db, "run-1", runtime_dir=runtime_dir, replace=True)
+    assert replaced == result
+    assert events_path.read_bytes() == original_bytes
+    assert event_rows(db) == original_rows
+
+    db.execute("UPDATE run SET status = 'running' WHERE id = 'run-1'")
+    with pytest.raises(AgentsCompareError) as active_info:
+        regenerate_events(db, "run-1", runtime_dir=runtime_dir, replace=True)
+    assert active_info.value.code == "run_active"
+
+
+@pytest.mark.plan("A-07-AC2")
+def test_regeneration_rejects_raw_content_that_does_not_match_index(db, runtime_dir):
+    with EventRecorder(db, "run-1", runtime_dir=runtime_dir) as recorder:
+        recorder.record_raw_line(b'{"value":1}', received_at=RECEIVED_AT)
+
+    directory = runtime_dir / "runs" / "run-1"
+    (directory / "events.jsonl").unlink()
+    with (directory / "raw-events.jsonl").open("ab") as stream:
+        stream.write(b'{"value":2}\n')
+
+    with pytest.raises(AgentsCompareError) as info:
+        regenerate_events(db, "run-1", runtime_dir=runtime_dir)
+    assert info.value.code == "raw_index_mismatch"
+
+
+@pytest.mark.plan("A-07-AC3")
+def test_unparseable_lines_are_preserved_and_produce_one_failure_each(db, runtime_dir):
+    invalid_json = b'{"secret":?}\r'
+    invalid_utf8 = b'{"secret":"\xff"}\r'
+    with EventRecorder(db, "run-1", runtime_dir=runtime_dir) as recorder:
+        json_events = recorder.record_raw_line(invalid_json, received_at=RECEIVED_AT)
+        utf8_events = recorder.record_raw_line(invalid_utf8, received_at=RECEIVED_AT)
+
+    directory = runtime_dir / "runs" / "run-1"
+    raw_path = directory / "raw-events.jsonl"
+    events_path = directory / "events.jsonl"
+    assert raw_path.read_bytes() == invalid_json + b"\n" + invalid_utf8 + b"\n"
+    assert len(json_events) == len(utf8_events) == 1
+
+    for line_no, (event, data) in enumerate(
+        zip(json_events + utf8_events, [invalid_json, invalid_utf8], strict=True), start=1
+    ):
+        assert event["event_type"] == "event.parse_failed"
+        assert event["raw_artifact_ref"] == f"runs/run-1/raw-events.jsonl#L{line_no}"
+        assert event["payload"]["raw_line"] == line_no
+        assert event["payload"]["raw_sha256"] == hashlib.sha256(data).hexdigest()
+        assert event["payload"]["raw_length"] == len(data)
+        assert "secret" not in str(event["payload"])
+    assert [row["event_type"] for row in event_rows(db)] == [
+        "event.parse_failed",
+        "event.parse_failed",
+    ]
+    assert stat.S_IMODE(raw_path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(events_path.stat().st_mode) == 0o600
+
+    artifacts = db.execute(
+        "SELECT kind, path FROM artifact WHERE run_id = 'run-1' ORDER BY kind"
+    ).fetchall()
+    assert [tuple(row) for row in artifacts] == [
+        ("events", "runs/run-1/events.jsonl"),
+        ("raw_log", "runs/run-1/raw-events.jsonl"),
+    ]
+
+
+@pytest.mark.plan("A-07-AC1")
+def test_open_rejects_noncontiguous_event_file(db, runtime_dir):
+    directory = runtime_dir / "runs" / "run-1"
+    directory.mkdir(parents=True)
+    (directory / "events.jsonl").write_bytes(serialize_envelope(make_envelope(2)))
+
+    with pytest.raises(AgentsCompareError) as info:
+        EventRecorder(db, "run-1", runtime_dir=runtime_dir)
+    assert info.value.code == "events_corrupt"
