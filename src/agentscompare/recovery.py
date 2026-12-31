@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import sqlite3
+import subprocess
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +21,7 @@ from agentscompare.adapters.spi import AgentAdapter, CandidateResult, PreparedRu
 from agentscompare.errors import AgentsCompareError
 from agentscompare.run_control import RunControlOptions
 from agentscompare.runs import RunRecord
+from agentscompare.store import connect
 
 
 @dataclass(frozen=True)
@@ -130,13 +135,15 @@ def _collect_and_finish(
 ) -> RecoveryDecision:
     try:
         _heartbeat(conn, run.id, owner_id, options)
-        candidate = run_control.collect_run(
+        candidate, collection_error = run_control._collect_with_fallback(
             conn, run.id, adapter, prepared, runtime_dir=runtime_dir
         )
         target, exit_reason = forced_terminal or _terminal_from_exit(prepared)
         _heartbeat(conn, run.id, owner_id, options)
         _record_candidate(conn, run.id, candidate)
         runs.transition_run(conn, run.id, target, exit_reason=exit_reason)
+        if collection_error is not None:
+            raise collection_error
         return RecoveryDecision(run.id, run.status, action, exit_reason)
     finally:
         _release(conn, run.id, owner_id)
@@ -223,26 +230,73 @@ def _recover_lost_agent(
     )
 
 
-def _valid_process_metadata(
-    lease: leases.LeaseRecord, process_data: dict[str, Any] | None
-) -> bool:
+def _process_identity(process_data: dict[str, Any] | None) -> tuple[int, int, str] | None:
     if process_data is None:
-        return False
+        return None
     pid = process_data.get("pid")
     pgid = process_data.get("pgid")
     started_at = process_data.get("started_at")
+    if (
+        not isinstance(pid, int)
+        or isinstance(pid, bool)
+        or pid <= 0
+        or not isinstance(pgid, int)
+        or isinstance(pgid, bool)
+        or pgid <= 0
+        or not isinstance(started_at, str)
+        or not started_at
+    ):
+        return None
+    return pid, pgid, started_at
+
+
+def _valid_process_metadata(
+    lease: leases.LeaseRecord, process_data: dict[str, Any] | None
+) -> bool:
+    identity = _process_identity(process_data)
     return (
-        isinstance(pid, int)
-        and not isinstance(pid, bool)
-        and pid > 0
-        and isinstance(pgid, int)
-        and not isinstance(pgid, bool)
-        and pgid > 0
-        and pid == lease.agent_pid
-        and pgid == lease.agent_pgid
-        and isinstance(started_at, str)
-        and bool(started_at)
+        identity is not None
+        and identity[0] == lease.agent_pid
+        and identity[1] == lease.agent_pgid
     )
+
+
+def _process_start_matches(process_data: dict[str, Any]) -> bool:
+    identity = _process_identity(process_data)
+    if identity is None:
+        return False
+    pid, _pgid, started_at = identity
+    env = dict(os.environ)
+    env["LC_ALL"] = "C"
+    try:
+        result = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "lstart="],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if result.returncode != 0:
+        return False
+    try:
+        actual = datetime.strptime(
+            " ".join(result.stdout.split()), "%a %b %d %H:%M:%S %Y"
+        ).astimezone(UTC)
+        expected = datetime.fromisoformat(started_at)
+        if expected.tzinfo is None:
+            expected = expected.replace(tzinfo=UTC)
+        else:
+            expected = expected.astimezone(UTC)
+    except ValueError:
+        return False
+    startup_ms = process_data.get("startup_ms", 0)
+    if not isinstance(startup_ms, int) or isinstance(startup_ms, bool) or startup_ms < 0:
+        startup_ms = 0
+    elapsed = (actual - expected).total_seconds()
+    return abs(elapsed) <= max(5.0, startup_ms / 1000 + 5.0)
 
 
 def _stdout_offset(conn: sqlite3.Connection, run_id: str) -> int:
@@ -267,6 +321,47 @@ def _needs_attention(
 ) -> RecoveryDecision:
     _release(conn, run.id, owner_id)
     return RecoveryDecision(run.id, run.status, "needs_attention", reason)
+
+
+def _recover_untracked_preparation(
+    conn: sqlite3.Connection,
+    run: RunRecord,
+    lease: leases.LeaseRecord,
+    adapter_factory: Callable[[str], AgentAdapter],
+    *,
+    owner_id: str,
+    options: RunControlOptions,
+    runtime_dir: Path | None,
+) -> RecoveryDecision:
+    prepared = _load_prepared(run, lease)
+    if prepared is None:
+        return _mark_control_lost(conn, run, owner_id=owner_id, options=options)
+    process_path = prepared.control_dir / "process.json"
+    process_data = _read_json(process_path)
+    identity = _process_identity(process_data)
+    if identity is None:
+        if process_path.exists():
+            return _needs_attention(
+                conn, run, owner_id=owner_id, reason="process_metadata_mismatch"
+            )
+        return _mark_control_lost(conn, run, owner_id=owner_id, options=options)
+    _pid, pgid, _started_at = identity
+    if not _process_group_exists(pgid):
+        return _recover_lost_agent(
+            conn,
+            run,
+            lease,
+            adapter_factory,
+            owner_id=owner_id,
+            options=options,
+            runtime_dir=runtime_dir,
+        )
+    reason = (
+        "agent_process_untracked"
+        if _process_start_matches(process_data)
+        else "process_start_mismatch"
+    )
+    return _needs_attention(conn, run, owner_id=owner_id, reason=reason)
 
 
 def _resume_agent(
@@ -303,6 +398,8 @@ def _resume_agent(
         return _needs_attention(
             conn, run, owner_id=owner_id, reason="process_metadata_mismatch"
         )
+    if not _process_start_matches(process_data):
+        return _needs_attention(conn, run, owner_id=owner_id, reason="process_start_mismatch")
     prepared = _load_prepared(run, lease)
     if prepared is None:
         return _needs_attention(conn, run, owner_id=owner_id, reason="prepared_run_invalid")
@@ -347,15 +444,16 @@ def _recover_run(
     options: RunControlOptions,
     runtime_dir: Path | None,
     monitor: bool,
-) -> RecoveryDecision:
+) -> RecoveryDecision | None:
     lease = leases.get_lease(conn, run.id)
-    if (
-        lease is not None
-        and lease.released_at is None
-        and lease.owner_id != owner_id
-        and not leases.is_lease_stale(lease)
-    ):
-        return RecoveryDecision(run.id, run.status, "skipped_live_owner", "lease_held")
+    if lease is not None and lease.released_at is None:
+        stale = leases.is_lease_stale(lease)
+        if lease.owner_id != owner_id and not stale:
+            return RecoveryDecision(run.id, run.status, "skipped_live_owner", "lease_held")
+        if lease.owner_host != socket.gethostname() and (lease.owner_id == owner_id or stale):
+            return RecoveryDecision(
+                run.id, run.status, "needs_attention", "agent_owner_remote"
+            )
 
     if lease is None or lease.owner_id != owner_id or lease.released_at is not None:
         try:
@@ -370,8 +468,20 @@ def _recover_run(
             raise
 
     try:
+        run = runs.get_run(conn, run.id)
+        if run.status in run_state.TERMINAL_STATUSES:
+            _release(conn, run.id, owner_id)
+            return None
         if run.status in {"created", "preparing"} and lease.agent_pgid is None:
-            return _mark_control_lost(conn, run, owner_id=owner_id, options=options)
+            return _recover_untracked_preparation(
+                conn,
+                run,
+                lease,
+                adapter_factory,
+                owner_id=owner_id,
+                options=options,
+                runtime_dir=runtime_dir,
+            )
         if run.status == "collecting":
             return _recover_collecting(
                 conn,
@@ -403,6 +513,58 @@ def _recover_run(
         raise
 
 
+def _error_code(error: Exception) -> str:
+    if isinstance(error, AgentsCompareError):
+        return error.code
+    return type(error).__name__
+
+
+def _recovery_error_decision(
+    conn: sqlite3.Connection, run: RunRecord, error: Exception
+) -> RecoveryDecision:
+    try:
+        current = runs.get_run(conn, run.id)
+    except Exception:
+        current = run
+    if current.status in run_state.TERMINAL_STATUSES:
+        if run.status == "collecting":
+            action = "collected"
+        elif current.exit_reason in {"agent_lost", "control_lost"}:
+            action = "marked_failed"
+        else:
+            action = "resumed"
+        return RecoveryDecision(
+            run.id, run.status, action, current.exit_reason or _error_code(error)
+        )
+    return RecoveryDecision(run.id, run.status, "needs_attention", _error_code(error))
+
+
+def _monitor_recovered_run(
+    database: Path,
+    run: RunRecord,
+    adapter_factory: Callable[[str], AgentAdapter],
+    *,
+    owner_id: str,
+    options: RunControlOptions,
+    runtime_dir: Path | None,
+) -> RecoveryDecision | None:
+    worker_conn = connect(database)
+    try:
+        return _recover_run(
+            worker_conn,
+            run,
+            adapter_factory,
+            owner_id=owner_id,
+            options=options,
+            runtime_dir=runtime_dir,
+            monitor=True,
+        )
+    except Exception as exc:
+        return _recovery_error_decision(worker_conn, run, exc)
+    finally:
+        worker_conn.close()
+
+
 def recover_runs(
     conn: sqlite3.Connection,
     *,
@@ -419,21 +581,54 @@ def recover_runs(
         "SELECT id FROM run WHERE status NOT IN (?, ?, ?, ?) ORDER BY created_at, id",
         tuple(sorted(run_state.TERMINAL_STATUSES)),
     ).fetchall()
-    decisions = []
+    decisions: list[RecoveryDecision | None] = []
+    pending: list[tuple[int, RunRecord]] = []
     for row in active_runs:
         run = runs.get_run(conn, row["id"])
-        decisions.append(
-            _recover_run(
+        try:
+            decision = _recover_run(
                 conn,
                 run,
                 factory,
                 owner_id=owner_id,
                 options=control_options,
                 runtime_dir=runtime_dir,
-                monitor=monitor,
+                monitor=False,
             )
-        )
-    return decisions
+        except Exception as exc:
+            decision = _recovery_error_decision(conn, run, exc)
+        decisions.append(decision)
+        if decision is not None and decision.action == "resumed":
+            pending.append((len(decisions) - 1, run))
+
+    if monitor and pending:
+        database = conn.execute("PRAGMA database_list").fetchone()[2]
+        if not database:
+            for index, run in pending:
+                _release(conn, run.id, owner_id)
+                decisions[index] = RecoveryDecision(
+                    run.id, run.status, "needs_attention", "run_database_required"
+                )
+        else:
+            with ThreadPoolExecutor(max_workers=len(pending)) as executor:
+                futures = [
+                    (
+                        index,
+                        executor.submit(
+                            _monitor_recovered_run,
+                            Path(database),
+                            run,
+                            factory,
+                            owner_id=owner_id,
+                            options=control_options,
+                            runtime_dir=runtime_dir,
+                        ),
+                    )
+                    for index, run in pending
+                ]
+                for index, future in futures:
+                    decisions[index] = future.result()
+    return [decision for decision in decisions if decision is not None]
 
 
 __all__ = ["RecoveryDecision", "recover_runs"]

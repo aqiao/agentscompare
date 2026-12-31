@@ -1,8 +1,10 @@
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -20,6 +22,7 @@ from agentscompare.sandbox import prepare_run_sandbox
 from agentscompare.store import connect, migrate
 
 RUN_ID = "run-recovery-test"
+SECOND_RUN_ID = "run-recovery-test-2"
 GIT_ENV_VARS = (
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -145,6 +148,21 @@ def context(tmp_path, monkeypatch):
         sandbox_root=tmp_path / "sandboxes",
     )
     conn.close()
+
+
+def insert_sibling_run(context, run_id=SECOND_RUN_ID):
+    context.conn.execute(
+        """
+        INSERT INTO run (
+            id, task_id, task_version, project_id, base_commit, agent_type,
+            lifecycle_stage, isolation_level, status, created_at
+        )
+        SELECT ?, task_id, task_version, project_id, base_commit, agent_type,
+               lifecycle_stage, isolation_level, 'created', created_at
+        FROM run WHERE id = ?
+        """,
+        (run_id, RUN_ID),
+    )
 
 
 def options(**changes):
@@ -444,12 +462,14 @@ def test_recovery_marks_run_without_agent_control_lost(context, status):
     assert leases.get_lease(context.conn, RUN_ID).released_at is not None
 
 
-def prepare_process(context, scenario):
-    transition_run(context.conn, RUN_ID, "preparing")
-    sandbox = prepare_run_sandbox(context.conn, RUN_ID, root=context.sandbox_root)
+def prepare_process(
+    context, scenario, *, run_id=RUN_ID, track_process=True, deadline_seconds=30
+):
+    transition_run(context.conn, run_id, "preparing")
+    sandbox = prepare_run_sandbox(context.conn, run_id, root=context.sandbox_root)
     adapter = FakeAdapter(scenario)
     prepared = adapter.prepare(
-        RunSpec(RUN_ID, "t1", 1, "prompt", None, None, 30.0),
+        RunSpec(run_id, "t1", 1, "prompt", None, None, 30.0),
         sandbox,
         ExecutionPolicy(),
         AgentProfile("clean"),
@@ -457,19 +477,20 @@ def prepare_process(context, scenario):
     assert isinstance(prepared, PreparedRun)
     run_control._write_prepared(prepared)
     process = adapter.start(prepared)
-    lease = leases.acquire_lease(context.conn, RUN_ID, owner_id="crashed-controller")
-    leases.record_agent_process(
-        context.conn,
-        RUN_ID,
-        owner_id=lease.owner_id,
-        agent_pid=process.pid,
-        agent_pgid=process.pgid,
-        control_dir=str(prepared.control_dir),
-        deadline_at=(datetime.now(UTC) + timedelta(seconds=30)).isoformat(
-            timespec="milliseconds"
-        ),
-    )
-    transition_run(context.conn, RUN_ID, "running")
+    lease = leases.acquire_lease(context.conn, run_id, owner_id="crashed-controller")
+    if track_process:
+        leases.record_agent_process(
+            context.conn,
+            run_id,
+            owner_id=lease.owner_id,
+            agent_pid=process.pid,
+            agent_pgid=process.pgid,
+            control_dir=str(prepared.control_dir),
+            deadline_at=(datetime.now(UTC) + timedelta(seconds=deadline_seconds)).isoformat(
+                timespec="milliseconds"
+            ),
+        )
+        transition_run(context.conn, run_id, "running")
     return adapter, prepared, process
 
 
@@ -534,6 +555,262 @@ def test_recovery_reports_process_metadata_mismatch_without_touching_group(conte
         ]
         assert get_run(context.conn, RUN_ID).status == "running"
         assert leases.get_lease(context.conn, RUN_ID).released_at is not None
+        os.killpg(pgid, 0)
+    finally:
+        kill_group(pgid)
+        process.wait(timeout=5)
+
+
+@pytest.mark.plan("A-10-AC3")
+def test_recovery_collection_failure_finishes_run_and_continues(context):
+    _adapter, prepared, process = prepare_process(context, "success")
+    pgid = process.pgid
+    try:
+        assert process.wait(timeout=5) == 0
+        transition_run(context.conn, RUN_ID, "collecting")
+        leases.release_lease(context.conn, RUN_ID, owner_id="crashed-controller")
+        shutil.rmtree(prepared.sandbox.repo_dir / ".git")
+        insert_sibling_run(context)
+
+        decisions = recover_runs(
+            context.conn,
+            owner_id="recovery-controller",
+            options=options(),
+            runtime_dir=context.runtime_dir,
+        )
+
+        by_run = {item.run_id: item for item in decisions}
+        assert (by_run[RUN_ID].action, by_run[RUN_ID].reason) == (
+            "collected",
+            "agent_exited",
+        )
+        assert (by_run[SECOND_RUN_ID].action, by_run[SECOND_RUN_ID].reason) == (
+            "marked_failed",
+            "control_lost",
+        )
+        assert get_run(context.conn, RUN_ID).status == "succeeded"
+        assert get_run(context.conn, SECOND_RUN_ID).status == "failed"
+        assert {
+            f"runs/{RUN_ID}/stdout.log",
+            f"runs/{RUN_ID}/stderr.log",
+            f"runs/{RUN_ID}/process.json",
+            f"runs/{RUN_ID}/exit.json",
+        } <= artifact_names(context)
+    finally:
+        kill_group(pgid)
+        process.wait(timeout=5)
+
+
+@pytest.mark.plan("A-10-AC3")
+def test_recovery_rereads_terminal_run_after_acquiring_lease(context, monkeypatch):
+    original_acquire = leases.acquire_lease
+
+    def finish_then_acquire(conn, run_id, *, owner_id, ttl_seconds=30.0):
+        context.conn.execute(
+            "UPDATE run SET delivery = 'not_sent', native_status = 'failed' WHERE id = ?",
+            (run_id,),
+        )
+        transition_run(conn, run_id, "failed", exit_reason="control_lost")
+        return original_acquire(conn, run_id, owner_id=owner_id, ttl_seconds=ttl_seconds)
+
+    monkeypatch.setattr(leases, "acquire_lease", finish_then_acquire)
+
+    decisions = recover_runs(
+        context.conn,
+        owner_id="recovery-controller",
+        options=options(),
+        runtime_dir=context.runtime_dir,
+    )
+
+    assert decisions == []
+    run = get_run(context.conn, RUN_ID)
+    assert run.status == "failed"
+    assert run.exit_reason == "control_lost"
+    assert leases.get_lease(context.conn, RUN_ID).released_at is not None
+
+
+@pytest.mark.plan("A-10-AC3")
+def test_recovery_monitors_multiple_live_runs_concurrently(context, counting_factory):
+    insert_sibling_run(context)
+    _adapter, _prepared, first = prepare_process(context, "timeout")
+    _adapter, _prepared, second = prepare_process(
+        context, "timeout", run_id=SECOND_RUN_ID, deadline_seconds=-1
+    )
+    leases.release_lease(context.conn, RUN_ID, owner_id="crashed-controller")
+    leases.release_lease(context.conn, SECOND_RUN_ID, owner_id="crashed-controller")
+    decisions = []
+    errors = []
+
+    def recover_in_thread():
+        worker_conn = connect(context.db_path)
+        try:
+            decisions.extend(
+                recover_runs(
+                    worker_conn,
+                    owner_id="recovery-controller",
+                    adapter_factory=counting_factory.factory,
+                    options=options(),
+                    runtime_dir=context.runtime_dir,
+                )
+            )
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            worker_conn.close()
+
+    thread = threading.Thread(target=recover_in_thread)
+    try:
+        thread.start()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            first.poll()
+            second.poll()
+            if get_run(context.conn, SECOND_RUN_ID).status == "timed_out":
+                break
+            if not thread.is_alive():
+                break
+            time.sleep(0.01)
+        assert get_run(context.conn, SECOND_RUN_ID).status == "timed_out"
+        assert get_run(context.conn, RUN_ID).status == "running"
+
+        leases.request_cancel(context.conn, RUN_ID, "finish concurrent recovery test")
+        while thread.is_alive():
+            first.poll()
+            second.poll()
+            thread.join(timeout=0.01)
+        assert not thread.is_alive()
+        assert errors == []
+        assert {item.run_id: item.action for item in decisions} == {
+            RUN_ID: "resumed",
+            SECOND_RUN_ID: "resumed",
+        }
+        assert get_run(context.conn, RUN_ID).status == "cancelled"
+        assert get_run(context.conn, SECOND_RUN_ID).exit_reason == "timeout"
+        assert context.conn.execute("SELECT COUNT(*) FROM run").fetchone()[0] == 2
+        assert len(counting_factory.adapters) == 2
+        assert all(adapter.start_calls == 0 for adapter in counting_factory.adapters)
+    finally:
+        if thread.is_alive() and get_run(context.conn, RUN_ID).status == "running":
+            leases.request_cancel(context.conn, RUN_ID, "clean up concurrent recovery test")
+        while thread.is_alive():
+            first.poll()
+            second.poll()
+            thread.join(timeout=0.01)
+        for process in (first, second):
+            kill_group(process.pgid)
+            process.wait(timeout=5)
+
+
+@pytest.mark.plan("A-10-AC3")
+def test_recovery_reports_live_untracked_preparing_process(context):
+    _adapter, _prepared, process = prepare_process(
+        context, "timeout", track_process=False
+    )
+    pgid = process.pgid
+    try:
+        leases.release_lease(context.conn, RUN_ID, owner_id="crashed-controller")
+
+        decisions = recover_runs(
+            context.conn,
+            owner_id="recovery-controller",
+            options=options(),
+            runtime_dir=context.runtime_dir,
+        )
+
+        assert [(item.action, item.reason) for item in decisions] == [
+            ("needs_attention", "agent_process_untracked")
+        ]
+        assert get_run(context.conn, RUN_ID).status == "preparing"
+        os.killpg(pgid, 0)
+    finally:
+        kill_group(pgid)
+        process.wait(timeout=5)
+
+
+@pytest.mark.plan("A-10-AC3")
+def test_recovery_collects_dead_untracked_preparing_process(context, counting_factory):
+    _adapter, _prepared, process = prepare_process(
+        context, "timeout", track_process=False
+    )
+    pgid = process.pgid
+    try:
+        kill_group(pgid)
+        process.wait(timeout=5)
+        wait_for_group_exit(pgid)
+        leases.release_lease(context.conn, RUN_ID, owner_id="crashed-controller")
+
+        decisions = recover_runs(
+            context.conn,
+            owner_id="recovery-controller",
+            adapter_factory=counting_factory.factory,
+            options=options(),
+            runtime_dir=context.runtime_dir,
+        )
+
+        assert [(item.action, item.reason) for item in decisions] == [
+            ("marked_failed", "agent_lost")
+        ]
+        run = get_run(context.conn, RUN_ID)
+        assert run.status == "failed"
+        assert run.exit_reason == "agent_lost"
+        assert {
+            f"runs/{RUN_ID}/stdout.log",
+            f"runs/{RUN_ID}/stderr.log",
+            f"runs/{RUN_ID}/process.json",
+            f"runs/{RUN_ID}/changed-files.json",
+        } <= artifact_names(context)
+        assert counting_factory.adapters[0].start_calls == 0
+    finally:
+        kill_group(pgid)
+        process.wait(timeout=5)
+
+
+@pytest.mark.plan("A-10-AC3")
+def test_recovery_rejects_stale_remote_owner(context):
+    leases.acquire_lease(context.conn, RUN_ID, owner_id="remote-controller")
+    context.conn.execute(
+        "UPDATE run_lease SET owner_host = 'other-host', expires_at = ? WHERE run_id = ?",
+        ("2000-01-01T00:00:00.000+00:00", RUN_ID),
+    )
+    before = dict(context.conn.execute("SELECT * FROM run WHERE id = ?", (RUN_ID,)).fetchone())
+
+    decisions = recover_runs(
+        context.conn,
+        owner_id="recovery-controller",
+        options=options(),
+        runtime_dir=context.runtime_dir,
+    )
+
+    assert [(item.action, item.reason) for item in decisions] == [
+        ("needs_attention", "agent_owner_remote")
+    ]
+    after = dict(context.conn.execute("SELECT * FROM run WHERE id = ?", (RUN_ID,)).fetchone())
+    assert after == before
+    assert leases.get_lease(context.conn, RUN_ID).owner_id == "remote-controller"
+
+
+@pytest.mark.plan("A-10-AC3")
+def test_recovery_rejects_process_start_mismatch(context):
+    _adapter, prepared, process = prepare_process(context, "timeout")
+    pgid = process.pgid
+    try:
+        process_path = prepared.control_dir / "process.json"
+        process_data = json.loads(process_path.read_text(encoding="utf-8"))
+        process_data["started_at"] = "2000-01-01T00:00:00.000+00:00"
+        process_path.write_text(json.dumps(process_data), encoding="utf-8")
+        leases.release_lease(context.conn, RUN_ID, owner_id="crashed-controller")
+
+        decisions = recover_runs(
+            context.conn,
+            owner_id="recovery-controller",
+            options=options(),
+            runtime_dir=context.runtime_dir,
+        )
+
+        assert [(item.action, item.reason) for item in decisions] == [
+            ("needs_attention", "process_start_mismatch")
+        ]
+        assert get_run(context.conn, RUN_ID).status == "running"
         os.killpg(pgid, 0)
     finally:
         kill_group(pgid)
