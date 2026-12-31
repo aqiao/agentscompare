@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import re
@@ -29,10 +30,94 @@ REMOTE_SCRIPT_SUFFIX = ".local/lib/agentscompare/fleet_scheduler.py"
 REMOTE_CONFIG_SUFFIX = ".config/agentscompare/fleet.json"
 REMOTE_ROOT_SUFFIX = ".local/share/agentscompare-fleet"
 REMOTE_PATH = f"{Path.home()}/.local/bin:{Path.home()}/.kimi-code/bin:/usr/local/bin:/usr/bin:/bin"
+SELF_SCRIPT_FILE = Path(__file__).resolve()
+RELEASE_KEEP = 5
+RELEASES_SUFFIX = ".local/share/agentscompare-fleet/releases"
 
 
 class FleetError(RuntimeError):
     pass
+
+
+def runtime_script_command() -> str:
+    return str(Path(__file__).resolve())
+
+
+def release_id_for(files: dict[str, bytes]) -> str:
+    digest = hashlib.sha256()
+    for name in sorted(files):
+        digest.update(name.encode() + b"\0" + files[name] + b"\0")
+    return digest.hexdigest()[:12]
+
+
+def create_local_release(
+    release_root: Path, files: dict[str, bytes], release_id: str, keep: int = 5
+) -> Path:
+    if not release_id or "/" in release_id or release_id.startswith(".") or release_id == "current":
+        raise ValueError("release_id 必须是非空的普通目录名")
+    if keep < 1:
+        raise ValueError("keep 必须大于等于 1")
+    if any(not name or "/" in name or name in {".", ".."} for name in files):
+        raise ValueError("文件名必须是不含路径分隔符的普通文件名")
+
+    release_root.mkdir(parents=True, exist_ok=True)
+    current = release_root / "current"
+    tmp_dir = release_root / f".tmp-{release_id}"
+    final_dir = release_root / release_id
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir)
+
+    try:
+        tmp_dir.mkdir()
+        for name, content in files.items():
+            if name.endswith(".py"):
+                compile(content, name, "exec")
+            target = tmp_dir / name
+            target.write_bytes(content)
+            target.chmod(0o755 if name.endswith(".py") else 0o644)
+        if final_dir.exists():
+            shutil.rmtree(final_dir)
+        os.replace(tmp_dir, final_dir)
+
+        tmp_link = release_root / f".current-{release_id}.tmp"
+        if tmp_link.exists() or tmp_link.is_symlink():
+            tmp_link.unlink()
+        os.symlink(release_id, tmp_link)
+        os.replace(tmp_link, current)
+    except Exception:
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir)
+        raise
+
+    active_dir = current.resolve() if current.exists() or current.is_symlink() else None
+    release_dirs = [
+        entry
+        for entry in release_root.iterdir()
+        if not entry.name.startswith(".")
+        and entry.name != "current"
+        and entry.is_dir()
+        and not entry.is_symlink()
+    ]
+    release_dirs.sort(key=lambda entry: entry.stat().st_mtime, reverse=True)
+    kept_old = 0
+    for release_dir in release_dirs:
+        if active_dir is not None and release_dir.resolve() == active_dir:
+            continue
+        if kept_old < keep - 1:
+            kept_old += 1
+        else:
+            shutil.rmtree(release_dir)
+    return final_dir
+
+
+def link_legacy_paths(legacy_dir: Path, release_dir: Path, names: list[str]) -> None:
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        tmp_link = legacy_dir / f".{name}.link-tmp"
+        if tmp_link.exists() or tmp_link.is_symlink():
+            tmp_link.unlink()
+        os.symlink(str(release_dir / name), tmp_link)
+        os.replace(tmp_link, legacy_dir / name)
 
 
 def utc_now() -> str:
@@ -1353,7 +1438,7 @@ def run_task(
         def implement_once():
             if "implemented" not in memo:
                 check_issue_budget(store, config, issue_number)
-                target_script = shlex.quote(str(remote_script(config, role)))
+                target_script = shlex.quote(runtime_script_command())
                 raw = run_checked(
                     ssh_to_role(config, role) + [f"python3.12 {target_script} remote-implement"],
                     input_text=json.dumps(request),
@@ -1394,7 +1479,7 @@ def run_task(
         def review_once(head_commit: str):
             if "review" not in memo:
                 check_issue_budget(store, config, issue_number)
-                review_script = shlex.quote(str(remote_script(config, "reviewer")))
+                review_script = shlex.quote(runtime_script_command())
                 review_req = {**request, "pr_url": pr_url, "head_commit": head_commit}
                 raw = run_checked(
                     ssh_to_role(config, "reviewer") + [f"python3.12 {review_script} remote-review"],
@@ -1712,7 +1797,7 @@ def run_daemon(config: dict[str, Any]) -> None:
                             "KillMode=control-group",
                             "--collect",
                             "/usr/bin/python3.12",
-                            str(remote_script(config, "controller")),
+                            runtime_script_command(),
                             "run-issue",
                             str(number),
                         ]
