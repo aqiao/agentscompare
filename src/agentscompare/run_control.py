@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import sqlite3
 import subprocess
 import tempfile
@@ -159,9 +158,8 @@ def _prepare_git_metadata(prepared: PreparedRun, directory: Path) -> Path:
         (metadata / "HEAD").write_text(
             f"{prepared.sandbox.base_commit}\n", encoding="ascii"
         )
-        for name in ("index", "packed-refs"):
-            if (source / name).is_file():
-                shutil.copyfile(source / name, metadata / name)
+        if (source / "packed-refs").is_file():
+            (metadata / "packed-refs").write_bytes((source / "packed-refs").read_bytes())
         (metadata / "objects").symlink_to(source / "objects", target_is_directory=True)
         (metadata / "refs").symlink_to(source / "refs", target_is_directory=True)
         (metadata / "config").write_text(
@@ -204,6 +202,42 @@ def _git_changed_files(prepared: PreparedRun) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="agentscompare-status-") as temporary:
         metadata = _prepare_git_metadata(prepared, Path(temporary))
         try:
+            agent_head = subprocess.run(
+                [
+                    "git",
+                    f"--git-dir={prepared.sandbox.repo_dir / '.git'}",
+                    "rev-parse",
+                    "--verify",
+                    "HEAD",
+                ],
+                capture_output=True,
+                check=False,
+                env=env,
+            )
+            if agent_head.returncode != 0:
+                raise AgentsCompareError(
+                    "changed_files_failed",
+                    "无法读取沙箱当前提交",
+                    {
+                        "run_id": prepared.run_spec.run_id,
+                        "stderr": agent_head.stderr.decode(errors="replace")[-4000:],
+                    },
+                )
+            read_tree = subprocess.run(
+                ["git", f"--git-dir={metadata}", "read-tree", agent_head.stdout.strip()],
+                capture_output=True,
+                check=False,
+                env=env,
+            )
+            if read_tree.returncode != 0:
+                raise AgentsCompareError(
+                    "changed_files_failed",
+                    "无法为沙箱建立独立的 Git 索引",
+                    {
+                        "run_id": prepared.run_spec.run_id,
+                        "stderr": read_tree.stderr.decode(errors="replace")[-4000:],
+                    },
+                )
             result = subprocess.run(
                 [
                     "git",
@@ -386,8 +420,9 @@ class _EventStream:
         self._thread.start()
 
     def _record(self) -> None:
-        conn = connect(self._database)
+        conn: sqlite3.Connection | None = None
         try:
+            conn = connect(self._database)
             with EventRecorder(
                 conn,
                 self._prepared.run_spec.run_id,
@@ -404,7 +439,8 @@ class _EventStream:
         finally:
             with self._condition:
                 self._condition.notify_all()
-            conn.close()
+            if conn is not None:
+                conn.close()
 
     def _stop_stdout(self) -> None:
         stop_stdout = getattr(self._process, "stop_stdout", None)
@@ -505,22 +541,22 @@ class _LeaseHeartbeat:
         self._thread.start()
 
     def _record(self) -> None:
-        conn = connect(self._database)
+        conn: sqlite3.Connection | None = None
         try:
+            conn = connect(self._database)
             while not self._stop.wait(self._options.heartbeat_interval):
-                try:
-                    leases.heartbeat(
-                        conn,
-                        self._run_id,
-                        owner_id=self._owner_id,
-                        ttl_seconds=self._options.lease_ttl,
-                    )
-                except BaseException as exc:
-                    with self._lock:
-                        self._error = exc
-                    return
+                leases.heartbeat(
+                    conn,
+                    self._run_id,
+                    owner_id=self._owner_id,
+                    ttl_seconds=self._options.lease_ttl,
+                )
+        except BaseException as exc:
+            with self._lock:
+                self._error = exc
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
 
     def check(self) -> None:
         with self._lock:
@@ -663,7 +699,7 @@ def monitor_run(
                 break
             time.sleep(options.poll_interval)
 
-        heartbeat.check()
+        heartbeat.lease(conn)
         if runs.get_run(conn, run_id).status == "running":
             runs.transition_run(conn, run_id, "collecting")
         event_error = stream.close(
@@ -674,7 +710,7 @@ def monitor_run(
         candidate, collection_error = _collect_with_fallback(
             conn, run_id, adapter, prepared, runtime_dir=runtime_dir
         )
-        heartbeat.check()
+        heartbeat.lease(conn)
         if not target:
             target, exit_reason = _natural_terminal(prepared, candidate)
         _record_candidate(conn, run_id, candidate)
@@ -689,6 +725,7 @@ def monitor_run(
             ) from event_error
         return RunOutcome(run_id, target, exit_reason, candidate, cancel)
     except BaseException:
+        # 非终态异常保留 Agent 进程组；execute_run 释放租约后由恢复流程接管。
         stream.close(stop=True, suppress_errors=True)
         raise
     finally:
@@ -722,7 +759,9 @@ def _fail_preparing(
     prepared: PreparedRun | None,
     error: BaseException,
     runtime_dir: Path | None,
+    heartbeat: _LeaseHeartbeat,
 ) -> None:
+    heartbeat.lease(conn)
     control_dir = prepared.control_dir if prepared is not None else None
     if control_dir is None and sandbox is not None:
         control_dir = sandbox.path / "adapter"
@@ -740,6 +779,7 @@ def _fail_preparing(
             _collect_control_artifacts(conn, run_id, control_dir, runtime_dir=runtime_dir)
     except BaseException as collection_error:
         error.add_note(f"准备失败后的产物回收也发生错误：{collection_error}")
+    heartbeat.lease(conn)
     runs.record_agent_outcome(conn, run_id, delivery="not_sent", native_status="failed")
     runs.transition_run(conn, run_id, "failed", exit_reason="start_failed")
 
@@ -767,7 +807,7 @@ def _cancel_preparing(
         conn, run_id, adapter, prepared, runtime_dir=runtime_dir
     )
     candidate = replace(candidate, delivery="not_sent")
-    heartbeat.check()
+    heartbeat.lease(conn)
     _record_candidate(conn, run_id, candidate)
     runs.transition_run(conn, run_id, "cancelled", exit_reason="cancel_requested")
     if collection_error is not None:
@@ -834,7 +874,9 @@ def execute_run(
             _write_prepared(prepared)
             heartbeat.lease(conn)
         except BaseException as exc:
-            heartbeat.check()
+            if isinstance(exc, AgentsCompareError) and exc.code == "run_lease_lost":
+                raise
+            heartbeat.lease(conn)
             _fail_preparing(
                 conn,
                 run_id,
@@ -844,6 +886,7 @@ def execute_run(
                 prepared,
                 exc,
                 runtime_dir,
+                heartbeat,
             )
             raise
 
@@ -863,7 +906,7 @@ def execute_run(
             try:
                 process = adapter.start(prepared)
             except Exception as exc:
-                heartbeat.check()
+                heartbeat.lease(conn)
                 if _read_control_json(prepared.control_dir / "exit.json") is None:
                     _write_exit(
                         prepared,
@@ -877,7 +920,7 @@ def execute_run(
                 candidate, collection_error = _collect_with_fallback(
                     conn, run_id, adapter, prepared, runtime_dir=runtime_dir
                 )
-                heartbeat.check()
+                heartbeat.lease(conn)
                 _record_candidate(conn, run_id, candidate)
                 runs.transition_run(conn, run_id, "failed", exit_reason="start_failed")
                 if collection_error is not None:

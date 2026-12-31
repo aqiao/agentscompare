@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import agentscompare.run_control as run_control_module
 from agentscompare import leases
 from agentscompare.adapters import process as process_module
 from agentscompare.adapters.fake import FakeAdapter
@@ -955,3 +956,173 @@ def test_stdout_lines_spanning_multiple_chunks_are_not_repeated(
     lines = list(process_module._iter_stdout_file(path, 123, threading.Event()))
 
     assert lines == [first, second, b"last"]
+
+
+@pytest.mark.plan("A-10-AC3")
+def test_prepare_lease_loss_does_not_fail_run_or_collect(context):
+    class LeaseStealingAdapter(FakeAdapter):
+        def __init__(self):
+            super().__init__("success")
+            self.start_called = False
+
+        def prepare(self, run_spec, sandbox, policy, profile):
+            prepared = super().prepare(run_spec, sandbox, policy, profile)
+            context.conn.execute(
+                "UPDATE run_lease SET owner_id = 'other-owner' WHERE run_id = ?", (RUN_ID,)
+            )
+            return prepared
+
+        def start(self, prepared_run):
+            self.start_called = True
+            return super().start(prepared_run)
+
+    adapter = LeaseStealingAdapter()
+    with pytest.raises(AgentsCompareError) as error:
+        execute(context, adapter)
+
+    assert error.value.code == "run_lease_lost"
+    assert not adapter.start_called
+    run = get_run(context.conn, RUN_ID)
+    assert run.status == "preparing"
+    assert run.exit_reason is None
+    lease = leases.get_lease(context.conn, RUN_ID)
+    assert lease.owner_id == "other-owner"
+    assert lease.released_at is None
+    assert not (Path(run.sandbox_path) / "adapter" / "exit.json").exists()
+    assert context.conn.execute(
+        "SELECT COUNT(*) FROM artifact WHERE run_id = ?", (RUN_ID,)
+    ).fetchone()[0] == 0
+
+
+@pytest.mark.plan("A-10-AC3")
+def test_start_failure_lease_loss_does_not_write_terminal_state(context):
+    class LeaseStealingStartAdapter(FakeAdapter):
+        def start(self, prepared_run):
+            context.conn.execute(
+                "UPDATE run_lease SET owner_id = 'other-owner' WHERE run_id = ?", (RUN_ID,)
+            )
+            raise AgentsCompareError("adapter_start_test_failed", "start failed")
+
+    with pytest.raises(AgentsCompareError) as error:
+        execute(context, LeaseStealingStartAdapter("start_failure"))
+
+    assert error.value.code == "run_lease_lost"
+    run = get_run(context.conn, RUN_ID)
+    assert run.status == "preparing"
+    assert run.exit_reason is None
+    assert leases.get_lease(context.conn, RUN_ID).owner_id == "other-owner"
+    assert not (Path(run.sandbox_path) / "adapter" / "exit.json").exists()
+
+
+@pytest.mark.plan("A-10-AC3")
+def test_collection_lease_loss_does_not_write_terminal_state(context):
+    class LeaseStealingCollectAdapter(FakeAdapter):
+        def collect(self, prepared_run):
+            context.conn.execute(
+                "UPDATE run_lease SET owner_id = 'other-owner' WHERE run_id = ?", (RUN_ID,)
+            )
+            return super().collect(prepared_run)
+
+    with pytest.raises(AgentsCompareError) as error:
+        execute(context, LeaseStealingCollectAdapter("success"))
+
+    assert error.value.code == "run_lease_lost"
+    run = get_run(context.conn, RUN_ID)
+    assert run.status == "collecting"
+    assert run.exit_reason is None
+    assert leases.get_lease(context.conn, RUN_ID).owner_id == "other-owner"
+
+
+@pytest.mark.plan("A-10-AC1")
+def test_collection_ignores_agent_assume_unchanged_index_flags(context):
+    outcome = execute(
+        context,
+        ShellAdapter(
+            "git update-index --assume-unchanged tracked.txt && "
+            "printf 'changed\\n' > tracked.txt"
+        ),
+    )
+
+    assert outcome.status == "succeeded"
+    changed = json.loads(
+        (context.runtime_dir / "runs" / RUN_ID / "changed-files.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert {"path": "tracked.txt", "status": "M"} in changed["files"]
+
+
+@pytest.mark.plan("A-10-AC1")
+def test_event_connection_failure_is_reported_after_collection(context, monkeypatch):
+    original_connect = run_control_module.connect
+
+    def fail_event_connection(database):
+        if threading.current_thread().name.startswith("run-events-"):
+            raise RuntimeError("event connection failed")
+        return original_connect(database)
+
+    monkeypatch.setattr(run_control_module, "connect", fail_event_connection)
+    with pytest.raises(AgentsCompareError) as error:
+        execute(context, ShellAdapter("exit 0"))
+
+    assert error.value.code == "run_event_recording_failed"
+    assert isinstance(error.value.__cause__, RuntimeError)
+    assert get_run(context.conn, RUN_ID).status == "succeeded"
+    assert (context.runtime_dir / "runs" / RUN_ID / "changed-files.json").is_file()
+
+
+@pytest.mark.plan("A-10-AC1")
+def test_heartbeat_connection_failure_is_reported(context, monkeypatch):
+    original_connect = run_control_module.connect
+
+    def fail_heartbeat_connection(database):
+        if threading.current_thread().name.startswith("run-heartbeat-"):
+            raise RuntimeError("heartbeat connection failed")
+        return original_connect(database)
+
+    monkeypatch.setattr(run_control_module, "connect", fail_heartbeat_connection)
+    with pytest.raises(RuntimeError, match="heartbeat connection failed"):
+        execute(context, FakeAdapter("success"))
+
+    assert get_run(context.conn, RUN_ID).status == "preparing"
+    lease = leases.get_lease(context.conn, RUN_ID)
+    assert lease.agent_pid is None
+    assert lease.released_at is not None
+
+
+@pytest.mark.plan("A-10-AC3")
+def test_monitor_heartbeat_failure_releases_lease_for_recovery(context, monkeypatch):
+    original_heartbeat = run_control_module.leases.heartbeat
+    monitoring = threading.Event()
+
+    class NotifyMonitorAdapter(ShellAdapter):
+        def start(self, prepared_run):
+            process = super().start(prepared_run)
+
+            class NotifyingProcess:
+                def __getattr__(self, name):
+                    return getattr(process, name)
+
+                def poll(self):
+                    monitoring.set()
+                    return process.poll()
+
+            return NotifyingProcess()
+
+    def fail_heartbeat(conn, run_id, **kwargs):
+        if monitoring.is_set():
+            raise RuntimeError("heartbeat write failed")
+        return original_heartbeat(conn, run_id, **kwargs)
+
+    monkeypatch.setattr(run_control_module.leases, "heartbeat", fail_heartbeat)
+    with pytest.raises(RuntimeError, match="heartbeat write failed"):
+        execute(context, NotifyMonitorAdapter("sleep 60"))
+
+    run = get_run(context.conn, RUN_ID)
+    assert run.status == "running"
+    assert run.exit_reason is None
+    lease = leases.get_lease(context.conn, RUN_ID)
+    assert lease.released_at is not None
+    os.killpg(lease.agent_pgid, 0)
+    assert not (Path(run.sandbox_path) / "adapter" / "exit.json").exists()
+    kill_group(lease.agent_pgid)
