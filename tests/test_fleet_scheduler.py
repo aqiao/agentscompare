@@ -2,6 +2,7 @@ import importlib.util
 import json
 import os
 import shlex
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -408,6 +409,37 @@ def test_release_id_for_is_stable_and_content_sensitive():
 def test_runtime_script_command_uses_resolved_module_path():
     assert fleet.SELF_SCRIPT_FILE == Path(fleet.__file__).resolve()
     assert fleet.runtime_script_command() == str(Path(fleet.__file__).resolve())
+
+
+def test_runtime_script_command_stays_on_version_loaded_through_symlink(
+    tmp_path, monkeypatch
+):
+    first_dir = tmp_path / "R1"
+    second_dir = tmp_path / "R2"
+    for release_dir in (first_dir, second_dir):
+        release_dir.mkdir()
+        (release_dir / "fleet_scheduler.py").write_bytes(SCRIPT.read_bytes())
+        (release_dir / "fleet_recovery.py").write_bytes(
+            SCRIPT.with_name("fleet_recovery.py").read_bytes()
+        )
+
+    legacy_script = tmp_path / "fleet_scheduler.py"
+    os.symlink(first_dir / "fleet_scheduler.py", legacy_script)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    spec = importlib.util.spec_from_file_location("fleet_release_r1", legacy_script)
+    loaded = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(loaded)
+    expected = str(first_dir / "fleet_scheduler.py")
+    assert loaded.runtime_script_command() == expected
+
+    next_link = tmp_path / ".fleet_scheduler.next"
+    os.symlink(second_dir / "fleet_scheduler.py", next_link)
+    os.replace(next_link, legacy_script)
+
+    assert legacy_script.resolve() == second_dir / "fleet_scheduler.py"
+    assert loaded.SELF_SCRIPT_FILE == first_dir / "fleet_scheduler.py"
+    assert loaded.runtime_script_command() == expected
 
 
 def test_run_daemon_uses_runtime_script_for_systemd_run(monkeypatch, tmp_path):

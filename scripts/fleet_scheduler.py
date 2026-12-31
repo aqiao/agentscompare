@@ -40,7 +40,7 @@ class FleetError(RuntimeError):
 
 
 def runtime_script_command() -> str:
-    return str(Path(__file__).resolve())
+    return str(SELF_SCRIPT_FILE)
 
 
 def release_id_for(files: dict[str, bytes]) -> str:
