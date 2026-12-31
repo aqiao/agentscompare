@@ -249,11 +249,11 @@ budget_spec, status, created_at
 #### Run
 
 ```text
-id, task_id, task_version, project_id, base_commit,
-agent_type, agent_version, adapter_version,
+id, task_id, task_version, task_spec_hash, project_id, base_commit,
+dependency_lock_hashes, agent_type, agent_version, adapter_version,
 requested_model, resolved_model, mode,
-prompt_template_hash, policy_hash, effective_config_hash,
-agent_session_id, lifecycle_stage, comparison_group_id, run_order,
+prompt_template_hash, policy_hash, effective_config_hash, price_book_version,
+config_sha256, agent_session_id, lifecycle_stage, comparison_group_id, run_order,
 isolation_level, sandbox_path, branch_name,
 parent_run_id, status, exit_reason,
 delivery, native_status,
