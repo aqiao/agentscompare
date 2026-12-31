@@ -6,6 +6,7 @@ import stat
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -210,6 +211,32 @@ def test_failed_artifact_insert_removes_renamed_target(db, runtime_dir, monkeypa
     assert db.execute("SELECT COUNT(*) FROM artifact").fetchone()[0] == 0
 
 
+@pytest.mark.plan("A-02-AC1")
+def test_interrupt_after_commit_preserves_target_and_record(db, runtime_dir, monkeypatch):
+    real_transaction = artifacts.transaction
+
+    @contextmanager
+    def interrupt_after_commit(conn):
+        with real_transaction(conn):
+            yield conn
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(artifacts, "transaction", interrupt_after_commit)
+    with pytest.raises(KeyboardInterrupt):
+        write_artifact(db, "run-1", "output.log", b"content", "raw_log", runtime_dir=runtime_dir)
+
+    directory = runtime_dir / "runs" / "run-1"
+    target = directory / "output.log"
+    assert target.read_bytes() == b"content"
+    assert list(directory.glob(".*.tmp")) == []
+    row = db.execute(
+        "SELECT * FROM artifact WHERE path = ?", ("runs/run-1/output.log",)
+    ).fetchone()
+    assert row is not None
+    assert row["sha256"] == hashlib.sha256(b"content").hexdigest()
+    assert row["size_bytes"] == len(b"content")
+
+
 @pytest.mark.plan("A-02-AC2")
 @pytest.mark.parametrize(
     ("name", "data", "content"),
@@ -221,6 +248,7 @@ def test_failed_artifact_insert_removes_renamed_target(db, runtime_dir, monkeypa
             b"a" * (64 * 1024) + b"b" * 17 + b"c" * (64 * 1024),
         ),
         ("empty.bin", b"", b""),
+        ("x" * 230, b"long name", b"long name"),
     ],
 )
 def test_artifact_digest_size_and_path_match_file(db, runtime_dir, name, data, content):

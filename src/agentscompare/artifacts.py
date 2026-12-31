@@ -205,9 +205,10 @@ def write_artifact(
         raise AgentsCompareError("artifact_exists", f"产物已存在：{target}")
     _create_parent_directories(directory, relative)
 
-    temporary = target.parent / f".{target.name}.{uuid.uuid4().hex}.tmp"
+    temporary = target.parent / f".{uuid.uuid4().hex}.tmp"
     fd = -1
     published = False
+    record = None
     try:
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, FILE_MODE)
         os.fchmod(fd, FILE_MODE)
@@ -221,6 +222,7 @@ def write_artifact(
             os.fsync(stream.fileno())
 
         try:
+            # 硬链接发布可避免同名并发写入覆盖证据；运行时目录需支持硬链接。
             os.link(temporary, target)
         except FileExistsError as exc:
             raise AgentsCompareError("artifact_exists", f"产物已存在：{target}") from exc
@@ -238,7 +240,10 @@ def write_artifact(
             except OSError:
                 pass
         _discard(temporary)
-        if published:
+        registered = record is not None and conn.execute(
+            "SELECT 1 FROM artifact WHERE id = ?", (record.id,)
+        ).fetchone()
+        if published and not registered:
             _discard(target)
         raise
 
