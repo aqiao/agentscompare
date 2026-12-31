@@ -165,8 +165,11 @@ def wait_for_agent(conn):
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         lease = leases.get_lease(conn, RUN_ID)
-        if lease is not None and lease.agent_pgid is not None:
-            assert get_run(conn, RUN_ID).status == "running"
+        if (
+            lease is not None
+            and lease.agent_pgid is not None
+            and get_run(conn, RUN_ID).status == "running"
+        ):
             return lease
         time.sleep(0.01)
     pytest.fail("Run 未及时进入 running 并登记 Agent 进程")
