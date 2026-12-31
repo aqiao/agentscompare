@@ -1,9 +1,11 @@
 import hashlib
 import json
+import sqlite3
 import stat
 
 import pytest
 
+import agentscompare.events.store as event_store
 from agentscompare.errors import AgentsCompareError
 from agentscompare.events import (
     DEFAULT_CONVERTER,
@@ -291,3 +293,160 @@ def test_open_rejects_noncontiguous_event_file(db, runtime_dir):
     with pytest.raises(AgentsCompareError) as info:
         EventRecorder(db, "run-1", runtime_dir=runtime_dir)
     assert info.value.code == "events_corrupt"
+
+
+@pytest.mark.plan("A-07-AC2")
+def test_deep_json_becomes_parse_failure_and_regenerates_identically(db, runtime_dir):
+    deep_line = b'{"a":' * 2500 + b"null" + b"}" * 2500
+    with EventRecorder(db, "run-1", runtime_dir=runtime_dir) as recorder:
+        events = recorder.record_raw_line(deep_line, received_at=RECEIVED_AT)
+
+    assert len(events) == 1
+    assert events[0]["event_type"] == "event.parse_failed"
+    assert events[0]["payload"]["error"] == "converter_error"
+    assert events[0]["payload"]["raw_sha256"] == hashlib.sha256(deep_line).hexdigest()
+    events_path = runtime_dir / "runs" / "run-1" / "events.jsonl"
+    original_bytes = events_path.read_bytes()
+    original_rows = event_rows(db)
+    events_path.unlink()
+
+    regenerate_events(db, "run-1", runtime_dir=runtime_dir)
+
+    assert events_path.read_bytes() == original_bytes
+    assert event_rows(db) == original_rows
+
+
+@pytest.mark.plan("A-07-AC3")
+def test_raw_line_with_embedded_newline_is_rejected_before_writing(db, runtime_dir):
+    with EventRecorder(db, "run-1", runtime_dir=runtime_dir) as recorder:
+        with pytest.raises(ValueError, match="换行符"):
+            recorder.record_raw_line(b'{"a":1}\n{"b":2}', received_at=RECEIVED_AT)
+
+        directory = runtime_dir / "runs" / "run-1"
+        assert (directory / "raw-events.jsonl").read_bytes() == b""
+        assert (directory / "events.jsonl").read_bytes() == b""
+        assert db.execute("SELECT COUNT(*) FROM raw_event_line").fetchone()[0] == 0
+        assert event_rows(db) == []
+
+
+@pytest.mark.plan("A-07-AC1")
+def test_raw_line_database_failure_rolls_back_file_and_can_retry(
+    db, runtime_dir, tmp_path
+):
+    recorder = EventRecorder(db, "run-1", runtime_dir=runtime_dir)
+    blocker = connect(tmp_path / "state.db")
+    db.execute("PRAGMA busy_timeout = 1")
+    blocker.execute("BEGIN IMMEDIATE")
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            recorder.record_raw_line(b'{"value":1}', received_at=RECEIVED_AT)
+    finally:
+        blocker.rollback()
+        blocker.close()
+
+    directory = runtime_dir / "runs" / "run-1"
+    assert (directory / "raw-events.jsonl").read_bytes() == b""
+    assert (directory / "events.jsonl").read_bytes() == b""
+    assert db.execute("SELECT COUNT(*) FROM raw_event_line").fetchone()[0] == 0
+    assert event_rows(db) == []
+
+    recorder.record_raw_line(b'{"value":1}', received_at=RECEIVED_AT)
+    recorder.record_raw_line(b'{"value":2}', received_at=RECEIVED_AT)
+    recorder.close()
+    with EventRecorder(db, "run-1", runtime_dir=runtime_dir):
+        pass
+    assert [event["sequence"] for event in event_file_rows(directory / "events.jsonl")] == [1, 2]
+    assert [row["line_no"] for row in db.execute("SELECT * FROM raw_event_line")] == [1, 2]
+
+
+@pytest.mark.plan("A-07-AC1")
+def test_append_database_failure_rolls_back_file_and_retry_is_idempotent(
+    db, runtime_dir, tmp_path
+):
+    recorder = EventRecorder(db, "run-1", runtime_dir=runtime_dir)
+    recorder.record_raw_line(b'{"value":1}', received_at=RECEIVED_AT)
+    second = make_envelope(2)
+    events_path = runtime_dir / "runs" / "run-1" / "events.jsonl"
+    original_bytes = events_path.read_bytes()
+    blocker = connect(tmp_path / "state.db")
+    db.execute("PRAGMA busy_timeout = 1")
+    blocker.execute("BEGIN IMMEDIATE")
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            recorder.append_events([second])
+    finally:
+        blocker.rollback()
+        blocker.close()
+
+    assert events_path.read_bytes() == original_bytes
+    assert [row["sequence"] for row in event_rows(db)] == [1]
+
+    recorder.append_events([second])
+    recorder.append_events([second])
+    recorder.close()
+    assert [event["sequence"] for event in event_file_rows(events_path)] == [1, 2]
+    assert [row["sequence"] for row in event_rows(db)] == [1, 2]
+    with EventRecorder(db, "run-1", runtime_dir=runtime_dir):
+        pass
+
+
+@pytest.mark.plan("A-07-AC1")
+def test_close_can_retry_and_keeps_one_artifact_per_path(db, runtime_dir, tmp_path):
+    recorder = EventRecorder(db, "run-1", runtime_dir=runtime_dir)
+    recorder.record_raw_line(b'{"value":1}', received_at=RECEIVED_AT)
+    blocker = connect(tmp_path / "state.db")
+    db.execute("PRAGMA busy_timeout = 1")
+    blocker.execute("BEGIN IMMEDIATE")
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            recorder.close()
+    finally:
+        blocker.rollback()
+        blocker.close()
+
+    recorder.close()
+    recorder.close()
+    with EventRecorder(db, "run-1", runtime_dir=runtime_dir):
+        pass
+
+    artifacts = db.execute(
+        "SELECT kind, path FROM artifact WHERE run_id = 'run-1' ORDER BY kind"
+    ).fetchall()
+    assert [tuple(row) for row in artifacts] == [
+        ("events", "runs/run-1/events.jsonl"),
+        ("raw_log", "runs/run-1/raw-events.jsonl"),
+    ]
+    assert db.execute("SELECT COUNT(*) FROM event_conversion").fetchone()[0] == 1
+
+
+@pytest.mark.plan("A-07-AC2")
+def test_regeneration_database_failure_restores_file_and_sqlite(
+    db, runtime_dir, monkeypatch
+):
+    with EventRecorder(db, "run-1", runtime_dir=runtime_dir) as recorder:
+        recorder.record_raw_line(b'{"value":1}', received_at=RECEIVED_AT)
+    events_path = runtime_dir / "runs" / "run-1" / "events.jsonl"
+    original_bytes = events_path.read_bytes()
+    original_rows = event_rows(db)
+    original_artifacts = [
+        tuple(row)
+        for row in db.execute("SELECT id, path, sha256 FROM artifact ORDER BY id")
+    ]
+
+    def fail_insert(_conn, _envelope, *, ignore=False):
+        raise sqlite3.IntegrityError("forced event insert failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(event_store, "_insert_event", fail_insert)
+        with pytest.raises(sqlite3.IntegrityError, match="forced"):
+            regenerate_events(db, "run-1", runtime_dir=runtime_dir, replace=True)
+
+    assert events_path.read_bytes() == original_bytes
+    assert event_rows(db) == original_rows
+    assert [
+        tuple(row) for row in db.execute("SELECT id, path, sha256 FROM artifact ORDER BY id")
+    ] == original_artifacts
+
+    regenerate_events(db, "run-1", runtime_dir=runtime_dir, replace=True)
+    assert events_path.read_bytes() == original_bytes
+    assert event_rows(db) == original_rows

@@ -17,6 +17,7 @@ from agentscompare.artifacts import file_digest, register_artifact, run_dir, wri
 from agentscompare.errors import AgentsCompareError
 from agentscompare.events.converters import (
     DEFAULT_CONVERTER,
+    ConvertedEvent,
     EventConverter,
     RawLine,
     convert_line,
@@ -77,20 +78,63 @@ def _payload_json(payload: dict) -> str:
     )
 
 
+def _payload_for_sqlite(conn: sqlite3.Connection, payload: dict) -> str:
+    try:
+        text = _payload_json(payload)
+        valid = conn.execute("SELECT json_valid(?)", (text,)).fetchone()[0]
+    except (TypeError, ValueError, RecursionError, sqlite3.Error) as exc:
+        raise AgentsCompareError(
+            "events_corrupt", "事件 payload 不是 SQLite 可接受的 JSON"
+        ) from exc
+    if not valid:
+        raise AgentsCompareError("events_corrupt", "事件 payload 不是 SQLite 可接受的 JSON")
+    return text
+
+
+def _convert_line(
+    conn: sqlite3.Connection, converter: EventConverter, line: RawLine
+) -> list[ConvertedEvent]:
+    converted_events = convert_line(converter, line)
+    accepted = []
+    for converted in converted_events:
+        try:
+            _payload_for_sqlite(conn, converted.payload)
+        except AgentsCompareError:
+            accepted.append(
+                ConvertedEvent(
+                    event_type="event.parse_failed",
+                    payload={
+                        "error": "converter_error",
+                        "message": "event payload is not accepted by SQLite JSON",
+                        "raw_line": line.line_no,
+                        "raw_sha256": hashlib.sha256(line.data).hexdigest(),
+                        "raw_length": len(line.data),
+                        "converter": converter.name,
+                        "converter_version": converter.version,
+                    },
+                    timestamp=None,
+                )
+            )
+        else:
+            accepted.append(converted)
+    return accepted
+
+
 def _insert_event(conn: sqlite3.Connection, envelope: dict, *, ignore: bool = False) -> None:
-    verb = "INSERT OR IGNORE" if ignore else "INSERT"
+    on_conflict = "ON CONFLICT(run_id, sequence) DO NOTHING" if ignore else ""
     conn.execute(
         f"""
-        {verb} INTO event (
+        INSERT INTO event (
             run_id, sequence, timestamp, event_type, payload, raw_artifact_ref
         ) VALUES (?, ?, ?, ?, ?, ?)
+        {on_conflict}
         """,
         (
             envelope["run_id"],
             envelope["sequence"],
             envelope["timestamp"],
             envelope["event_type"],
-            _payload_json(envelope["payload"]),
+            _payload_for_sqlite(conn, envelope["payload"]),
             envelope["raw_artifact_ref"],
         ),
     )
@@ -177,6 +221,42 @@ def _fsync_directory(path: Path) -> None:
         os.close(fd)
 
 
+def _artifact_path(run_id: str, name: str) -> str:
+    return f"runs/{run_id}/{name}"
+
+
+def _register_current_artifact(
+    conn: sqlite3.Connection,
+    run_id: str,
+    name: str,
+    kind: str,
+    runtime_dir: Path | None,
+) -> tuple[str, str, int]:
+    sha256, size = file_digest(run_dir(run_id, runtime_dir=runtime_dir) / name)
+    path = _artifact_path(run_id, name)
+    row = conn.execute(
+        """
+        SELECT id FROM artifact
+        WHERE run_id = ? AND path = ? AND sha256 = ? AND size_bytes = ?
+        LIMIT 1
+        """,
+        (run_id, path, sha256, size),
+    ).fetchone()
+    artifact_id = row["id"] if row is not None else register_artifact(
+        conn, run_id, name, kind, runtime_dir=runtime_dir
+    ).id
+    return artifact_id, sha256, size
+
+
+def _discard_other_artifacts(
+    conn: sqlite3.Connection, run_id: str, name: str, keep_id: str
+) -> None:
+    conn.execute(
+        "DELETE FROM artifact WHERE run_id = ? AND path = ? AND id != ?",
+        (run_id, _artifact_path(run_id, name), keep_id),
+    )
+
+
 class EventRecorder:
     """逐行保存原始输出，并追加对应的标准事件和 SQLite 索引。"""
 
@@ -220,6 +300,7 @@ class EventRecorder:
         self._raw_line_no = len(raw_lines)
         self._raw_offset = len(raw_data)
         self._closed = False
+        self._streams_closed = False
         self._raw_stream = _open_append(self.raw_path)
         try:
             self._events_stream = _open_append(self.events_path)
@@ -234,16 +315,18 @@ class EventRecorder:
         self.close()
 
     def _require_open(self) -> None:
-        if self._closed:
+        if self._closed or self._streams_closed:
             raise RuntimeError("EventRecorder 已关闭")
 
     def record_raw_line(self, data: bytes, *, received_at: str | None = None) -> list[dict]:
         """原样追加一行，转换它并返回本行产生的标准事件。"""
         self._require_open()
+        if b"\n" in data:
+            raise ValueError("原始事件行不能包含换行符")
         received_at = _now() if received_at is None else received_at
         line_no = self._raw_line_no + 1
         line = RawLine(line_no, data, received_at)
-        converted_events = convert_line(self.converter, line)
+        converted_events = _convert_line(self.conn, self.converter, line)
         envelopes = [
             build_envelope(
                 self.run_id,
@@ -255,27 +338,7 @@ class EventRecorder:
             for index, converted in enumerate(converted_events, start=1)
         ]
 
-        self._raw_stream.write(data + b"\n")
-        self._raw_stream.flush()
-        with transaction(self.conn):
-            self.conn.execute(
-                """
-                INSERT INTO raw_event_line (
-                    run_id, line_no, received_at, byte_offset, byte_length, sha256
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    self.run_id,
-                    line_no,
-                    received_at,
-                    self._raw_offset,
-                    len(data),
-                    hashlib.sha256(data).hexdigest(),
-                ),
-            )
-        self._raw_line_no = line_no
-        self._raw_offset += len(data) + 1
-        self.append_events(envelopes)
+        self._commit_events(envelopes, raw_line=line)
         return envelopes
 
     def append_events(self, envelopes: Iterable[dict]) -> None:
@@ -288,6 +351,7 @@ class EventRecorder:
             validated = parse_envelope_line(serialized[:-1])
             if validated["run_id"] != self.run_id:
                 raise AgentsCompareError("events_corrupt", "事件 run_id 与记录器不一致")
+            _payload_for_sqlite(self.conn, validated["payload"])
             sequence = validated["sequence"]
             existing = pending_by_sequence.get(sequence, self._events.get(sequence))
             if existing is not None:
@@ -309,37 +373,78 @@ class EventRecorder:
             pending.append(validated)
             pending_by_sequence[sequence] = validated
 
-        if not pending:
+        self._commit_events(pending)
+
+    def _commit_events(self, envelopes: list[dict], *, raw_line: RawLine | None = None) -> None:
+        if raw_line is None and not envelopes:
             return
-        self._events_stream.write(b"".join(serialize_envelope(item) for item in pending))
-        self._events_stream.flush()
-        with transaction(self.conn):
-            for envelope in pending:
-                _insert_event(self.conn, envelope)
-        for envelope in pending:
+        events_data = b"".join(serialize_envelope(envelope) for envelope in envelopes)
+        raw_size = self._raw_offset
+        events_size = os.fstat(self._events_stream.fileno()).st_size
+        try:
+            with transaction(self.conn):
+                if raw_line is not None:
+                    self.conn.execute(
+                        """
+                        INSERT INTO raw_event_line (
+                            run_id, line_no, received_at, byte_offset, byte_length, sha256
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            self.run_id,
+                            raw_line.line_no,
+                            raw_line.received_at,
+                            self._raw_offset,
+                            len(raw_line.data),
+                            hashlib.sha256(raw_line.data).hexdigest(),
+                        ),
+                    )
+                    self._raw_stream.write(raw_line.data + b"\n")
+                    self._raw_stream.flush()
+                if events_data:
+                    self._events_stream.write(events_data)
+                    self._events_stream.flush()
+                for envelope in envelopes:
+                    _insert_event(self.conn, envelope)
+        except BaseException:
+            for stream, size in (
+                (self._raw_stream, raw_size),
+                (self._events_stream, events_size),
+            ):
+                stream.truncate(size)
+                stream.flush()
+            raise
+
+        if raw_line is not None:
+            self._raw_line_no = raw_line.line_no
+            self._raw_offset += len(raw_line.data) + 1
+        for envelope in envelopes:
             self._events[envelope["sequence"]] = envelope
-        self._last_sequence += len(pending)
+        self._last_sequence += len(envelopes)
 
     def close(self) -> None:
         """持久化两个文件，登记产物并记录本次转换版本和摘要。"""
         if self._closed:
             return
-        for stream in (self._raw_stream, self._events_stream):
-            stream.flush()
-            os.fsync(stream.fileno())
-        self._raw_stream.close()
-        self._events_stream.close()
-        self._closed = True
+        if not self._streams_closed:
+            for stream in (self._raw_stream, self._events_stream):
+                if not stream.closed:
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            for stream in (self._raw_stream, self._events_stream):
+                if not stream.closed:
+                    stream.close()
+            self._streams_closed = True
 
-        register_artifact(
-            self.conn, self.run_id, RAW_EVENTS_NAME, "raw_log", runtime_dir=self.runtime_dir
+        raw_id, raw_sha256, _ = _register_current_artifact(
+            self.conn, self.run_id, RAW_EVENTS_NAME, "raw_log", self.runtime_dir
         )
-        register_artifact(
-            self.conn, self.run_id, EVENTS_NAME, "events", runtime_dir=self.runtime_dir
+        events_id, events_sha256, _ = _register_current_artifact(
+            self.conn, self.run_id, EVENTS_NAME, "events", self.runtime_dir
         )
-        raw_sha256, _ = file_digest(self.raw_path)
-        events_sha256, _ = file_digest(self.events_path)
         with transaction(self.conn):
+            _discard_other_artifacts(self.conn, self.run_id, RAW_EVENTS_NAME, raw_id)
+            _discard_other_artifacts(self.conn, self.run_id, EVENTS_NAME, events_id)
             _upsert_conversion(
                 self.conn,
                 self.run_id,
@@ -348,6 +453,7 @@ class EventRecorder:
                 events_sha256,
                 self._last_sequence,
             )
+        self._closed = True
 
 
 def _validated_raw_lines(
@@ -383,13 +489,7 @@ def _validated_raw_lines(
         offset += len(data) + 1
 
 
-def _replace_events_file(
-    conn: sqlite3.Connection,
-    run_id: str,
-    target: Path,
-    data: bytes,
-    runtime_dir: Path | None,
-) -> None:
+def _atomic_replace(target: Path, data: bytes) -> None:
     fd, temporary_name = tempfile.mkstemp(
         prefix=f".{target.name}.", suffix=".tmp", dir=target.parent
     )
@@ -405,12 +505,30 @@ def _replace_events_file(
         os.replace(temporary, target)
         published = True
         _fsync_directory(target.parent)
-        register_artifact(conn, run_id, EVENTS_NAME, "events", runtime_dir=runtime_dir)
     finally:
         if fd >= 0:
             os.close(fd)
         if not published:
             temporary.unlink(missing_ok=True)
+
+
+def _replace_events_file(
+    conn: sqlite3.Connection,
+    run_id: str,
+    target: Path,
+    data: bytes,
+    runtime_dir: Path | None,
+) -> str:
+    _atomic_replace(target, data)
+    return register_artifact(conn, run_id, EVENTS_NAME, "events", runtime_dir=runtime_dir).id
+
+
+def _restore_events_file(target: Path, data: bytes | None) -> None:
+    if data is None:
+        target.unlink(missing_ok=True)
+        _fsync_directory(target.parent)
+    else:
+        _atomic_replace(target, data)
 
 
 def regenerate_events(
@@ -447,7 +565,7 @@ def regenerate_events(
 
     envelopes = []
     for line in raw_lines:
-        for converted in convert_line(selected, line):
+        for converted in _convert_line(conn, selected, line):
             envelopes.append(
                 build_envelope(
                     run_id,
@@ -458,25 +576,37 @@ def regenerate_events(
                 )
             )
     events_data = b"".join(serialize_envelope(envelope) for envelope in envelopes)
-
-    if events_path.exists():
-        _replace_events_file(conn, run_id, events_path, events_data, runtime_dir)
-    else:
-        write_artifact(conn, run_id, EVENTS_NAME, events_data, "events", runtime_dir=runtime_dir)
+    previous_events_data = events_path.read_bytes() if events_path.exists() else None
 
     raw_sha256 = hashlib.sha256(raw_data).hexdigest()
     events_sha256 = hashlib.sha256(events_data).hexdigest()
-    with transaction(conn):
-        conn.execute("DELETE FROM event WHERE run_id = ?", (run_id,))
-        for envelope in envelopes:
-            _insert_event(conn, envelope)
-        _upsert_conversion(
-            conn,
-            run_id,
-            selected,
-            raw_sha256,
-            events_sha256,
-            len(envelopes),
-        )
+    artifact_id = None
+    try:
+        if previous_events_data is not None:
+            artifact_id = _replace_events_file(
+                conn, run_id, events_path, events_data, runtime_dir
+            )
+        else:
+            artifact_id = write_artifact(
+                conn, run_id, EVENTS_NAME, events_data, "events", runtime_dir=runtime_dir
+            ).id
+        with transaction(conn):
+            conn.execute("DELETE FROM event WHERE run_id = ?", (run_id,))
+            for envelope in envelopes:
+                _insert_event(conn, envelope)
+            _discard_other_artifacts(conn, run_id, EVENTS_NAME, artifact_id)
+            _upsert_conversion(
+                conn,
+                run_id,
+                selected,
+                raw_sha256,
+                events_sha256,
+                len(envelopes),
+            )
+    except BaseException:
+        if artifact_id is not None:
+            conn.execute("DELETE FROM artifact WHERE id = ?", (artifact_id,))
+        _restore_events_file(events_path, previous_events_data)
+        raise
 
     return RegenerateResult(selected.name, selected.version, len(envelopes), events_sha256)
