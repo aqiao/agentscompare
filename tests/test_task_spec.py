@@ -2,6 +2,7 @@ import copy
 import json
 import re
 import sys
+from datetime import date
 
 import pytest
 import yaml
@@ -99,6 +100,79 @@ def test_invalid_and_unknown_fields_have_specific_paths():
 
 
 @pytest.mark.plan("A-05-AC1")
+def test_patterns_reject_trailing_newlines():
+    data = make_spec()
+    data["requirement"]["id"] += "\n"
+    data["requirement"]["project_id"] += "\n"
+    data["tasks"][0]["id"] += "\n"
+    data["tasks"][0]["base_commit"] += "\n"
+    data["tasks"][0]["task_class"] += "\n"
+    data["tasks"][1]["depends_on"] = ["A\n"]
+
+    assert issue_codes_and_paths(data) == {
+        ("invalid_value", "requirement.id"),
+        ("invalid_value", "requirement.project_id"),
+        ("invalid_value", "tasks[0].id"),
+        ("invalid_value", "tasks[0].base_commit"),
+        ("invalid_value", "tasks[0].task_class"),
+        ("invalid_value", "tasks[1].depends_on[0]"),
+    }
+
+
+@pytest.mark.plan("A-05-AC1")
+def test_integer_fields_reject_integral_floats():
+    data = make_spec()
+    data["requirement"]["version"] = 1.0
+    data["tasks"][0]["version"] = 1.0
+    data["tasks"][0]["budget"]["timeout_minutes"] = 10.0
+    data["tasks"][0]["budget"]["max_retries"] = 0.0
+
+    assert issue_codes_and_paths(data) == {
+        ("invalid_value", "requirement.version"),
+        ("invalid_value", "tasks[0].version"),
+        ("invalid_value", "tasks[0].budget.timeout_minutes"),
+        ("invalid_value", "tasks[0].budget.max_retries"),
+    }
+
+
+@pytest.mark.plan("A-05-AC1")
+def test_non_json_yaml_values_are_structured_validation_errors(tmp_path):
+    data = make_spec()
+    data["tasks"][0]["verification"]["since"] = date(2024, 1, 1)
+    path = tmp_path / "spec.yaml"
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+
+    with pytest.raises(AgentsCompareError) as caught:
+        check_spec(path)
+
+    assert caught.value.code == "spec_invalid"
+    assert [(issue["code"], issue["path"]) for issue in caught.value.details["issues"]] == [
+        ("invalid_value", "tasks[0].verification.since")
+    ]
+
+
+@pytest.mark.plan("A-05-AC1")
+def test_non_string_object_keys_are_rejected():
+    data = make_spec()
+    data["tasks"][0]["budget"][1] = "not-json"
+
+    assert issue_codes_and_paths(data) == {
+        ("invalid_value", "tasks[0].budget.1")
+    }
+
+
+@pytest.mark.plan("A-05-AC1")
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_numbers_are_rejected(value):
+    data = make_spec()
+    data["tasks"][0]["verification"]["score"] = value
+
+    assert issue_codes_and_paths(data) == {
+        ("invalid_value", "tasks[0].verification.score")
+    }
+
+
+@pytest.mark.plan("A-05-AC1")
 def test_comparison_task_requires_an_interface_contract():
     data = make_spec()
     data["tasks"][0]["comparison_grade"] = True
@@ -133,6 +207,38 @@ def test_missing_dependency_points_to_the_dependency_element():
 
     assert issue_codes_and_paths(data) == {
         ("missing_dependency", "tasks[1].depends_on[0]")
+    }
+
+
+@pytest.mark.plan("A-05-AC1")
+def test_invalid_depends_on_does_not_hide_a_task_from_its_dependents():
+    data = make_spec()
+    del data["tasks"][0]["depends_on"]
+
+    assert issue_codes_and_paths(data) == {
+        ("missing_field", "tasks[0].depends_on")
+    }
+
+
+@pytest.mark.plan("A-05-AC1")
+def test_duplicate_dependencies_do_not_hide_a_task_from_its_dependents():
+    data = make_spec()
+    data["tasks"][0]["depends_on"] = ["B", "B"]
+
+    assert issue_codes_and_paths(data) == {
+        ("invalid_value", "tasks[0].depends_on")
+    }
+
+
+@pytest.mark.plan("A-05-AC1")
+def test_duplicate_id_is_reported_even_when_depends_on_is_invalid():
+    data = make_spec()
+    data["tasks"][1]["id"] = "A"
+    del data["tasks"][1]["depends_on"]
+
+    assert issue_codes_and_paths(data) == {
+        ("duplicate_task_id", "tasks[1].id"),
+        ("missing_field", "tasks[1].depends_on"),
     }
 
 
@@ -224,6 +330,14 @@ def test_load_spec_file_reports_a_missing_file(tmp_path):
     assert caught.value.code == "spec_not_found"
 
 
+def test_load_spec_file_reports_a_directory_as_a_parse_error(tmp_path):
+    with pytest.raises(AgentsCompareError) as caught:
+        load_spec_file(tmp_path)
+
+    assert caught.value.code == "spec_invalid"
+    assert caught.value.details["issues"][0]["code"] == "parse_error"
+
+
 @pytest.mark.parametrize("content", ["tasks: [", "- not-a-mapping"])
 def test_load_spec_file_reports_parse_errors(tmp_path, content):
     path = tmp_path / "spec.yaml"
@@ -309,6 +423,23 @@ def test_topological_order_uses_file_order_within_dependency_levels(tmp_path):
     path.write_text(yaml.safe_dump(data), encoding="utf-8")
 
     assert check_spec(path).order == ["B", "A"]
+
+
+def test_deep_dependency_chain_does_not_hit_recursion_limit(tmp_path):
+    data = make_spec()
+    template = data["tasks"][0]
+    data["tasks"] = []
+    for index in range(1501):
+        task = copy.deepcopy(template)
+        task["id"] = f"T{index:04d}"
+        task["depends_on"] = [] if index == 0 else [f"T{index - 1:04d}"]
+        data["tasks"].append(task)
+    path = tmp_path / "spec.yaml"
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+
+    spec = check_spec(path)
+
+    assert spec.order == [f"T{index:04d}" for index in range(1501)]
 
 
 def test_spec_issue_omits_an_absent_cycle():

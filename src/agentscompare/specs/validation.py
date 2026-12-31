@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
@@ -61,6 +62,10 @@ class ValidatedSpec:
     order: list[str]
 
 
+def _is_integer(_checker: Any, instance: Any) -> bool:
+    return isinstance(instance, int) and not isinstance(instance, bool)
+
+
 @lru_cache(maxsize=1)
 def _validator() -> jsonschema.Draft202012Validator:
     schema_path = resources.files("agentscompare.specs").joinpath(
@@ -68,7 +73,13 @@ def _validator() -> jsonschema.Draft202012Validator:
     )
     schema = json.loads(schema_path.read_text(encoding="utf-8"))
     jsonschema.Draft202012Validator.check_schema(schema)
-    return jsonschema.Draft202012Validator(schema)
+    type_checker = jsonschema.Draft202012Validator.TYPE_CHECKER.redefine(
+        "integer", _is_integer
+    )
+    validator_class = jsonschema.validators.extend(
+        jsonschema.Draft202012Validator, type_checker=type_checker
+    )
+    return validator_class(schema)
 
 
 def load_spec_file(path: Path) -> Any:
@@ -77,7 +88,7 @@ def load_spec_file(path: Path) -> Any:
         text = spec_path.read_text(encoding="utf-8")
     except FileNotFoundError as exc:
         raise AgentsCompareError("spec_not_found", f"规格文件不存在：{spec_path}") from exc
-    except UnicodeDecodeError as exc:
+    except (UnicodeDecodeError, OSError) as exc:
         raise AgentsCompareError(
             "spec_invalid",
             f"无法解析规格文件：{spec_path}",
@@ -111,10 +122,10 @@ def validate_spec(data: Any) -> list[SpecIssue]:
         for error in _validator().iter_errors(data)
         for issue in _issues_from_schema_error(error)
     ]
+    issues.extend(_json_compatibility_issues(data))
     issues.extend(_dependency_issues(data))
     unique_issues = {
-        (issue.code, issue.path, issue.message, tuple(issue.cycle or [])): issue
-        for issue in issues
+        (issue.code, issue.path, tuple(issue.cycle or [])): issue for issue in issues
     }
     return sorted(unique_issues.values(), key=lambda issue: issue.path)
 
@@ -179,6 +190,36 @@ def _child_path(parent: str, field: Any) -> str:
     return f"{parent}.{field}" if parent != "$" else str(field)
 
 
+def _json_compatibility_issues(data: Mapping) -> list[SpecIssue]:
+    issues: list[SpecIssue] = []
+    pending = [(data, "$")]
+    while pending:
+        value, path = pending.pop()
+        if isinstance(value, dict):
+            for key, child in value.items():
+                child_path = _child_path(path, key)
+                if not isinstance(key, str):
+                    issues.append(
+                        SpecIssue("invalid_value", child_path, "对象的键必须是字符串")
+                    )
+                pending.append((child, child_path))
+        elif isinstance(value, list):
+            pending.extend(
+                (child, f"{path}[{index}]") for index, child in enumerate(value)
+            )
+        elif isinstance(value, float) and not math.isfinite(value):
+            issues.append(SpecIssue("invalid_value", path, "数值必须是有限数"))
+        elif value is not None and not isinstance(value, (str, int, float, bool)):
+            issues.append(
+                SpecIssue(
+                    "invalid_value",
+                    path,
+                    f"值必须是 JSON 兼容类型，实际为 {type(value).__name__}",
+                )
+            )
+    return issues
+
+
 def _issues_from_schema_error(error: jsonschema.ValidationError) -> list[SpecIssue]:
     path = _format_path(iter(error.absolute_path))
     if error.validator == "required":
@@ -203,15 +244,17 @@ def _issues_from_schema_error(error: jsonschema.ValidationError) -> list[SpecIss
     return [SpecIssue("invalid_value", path, error.message)]
 
 
-def _valid_dependency_task(task: Any) -> bool:
+def _valid_task_id(task: Any) -> bool:
     if not isinstance(task, Mapping):
         return False
     task_id = task.get("id")
+    return isinstance(task_id, str) and _ID_PATTERN.fullmatch(task_id) is not None
+
+
+def _valid_dependencies(task: Mapping) -> bool:
     dependencies = task.get("depends_on")
     return (
-        isinstance(task_id, str)
-        and _ID_PATTERN.fullmatch(task_id) is not None
-        and isinstance(dependencies, list)
+        isinstance(dependencies, list)
         and all(
             isinstance(dependency, str) and _ID_PATTERN.fullmatch(dependency) is not None
             for dependency in dependencies
@@ -226,7 +269,7 @@ def _dependency_issues(data: Mapping) -> list[SpecIssue]:
         return []
 
     indexed_tasks = [
-        (index, task) for index, task in enumerate(raw_tasks) if _valid_dependency_task(task)
+        (index, task) for index, task in enumerate(raw_tasks) if _valid_task_id(task)
     ]
     tasks_by_id: dict[str, tuple[int, Mapping]] = {}
     issues: list[SpecIssue] = []
@@ -240,6 +283,8 @@ def _dependency_issues(data: Mapping) -> list[SpecIssue]:
             tasks_by_id[task_id] = (index, task)
 
     for index, task in indexed_tasks:
+        if not _valid_dependencies(task):
+            continue
         for dependency_index, dependency in enumerate(task["depends_on"]):
             if dependency not in tasks_by_id:
                 issues.append(
@@ -251,7 +296,11 @@ def _dependency_issues(data: Mapping) -> list[SpecIssue]:
                 )
 
     graph = {
-        task_id: [dep for dep in task["depends_on"] if dep in tasks_by_id]
+        task_id: (
+            [dep for dep in task["depends_on"] if dep in tasks_by_id]
+            if _valid_dependencies(task)
+            else []
+        )
         for task_id, (_, task) in tasks_by_id.items()
     }
     issues.extend(_cycle_issues(graph, tasks_by_id))
@@ -273,13 +322,30 @@ def _cycle_issues(
     reported: set[tuple[str, ...]] = set()
     issues: list[SpecIssue] = []
 
-    def visit(task_id: str) -> None:
-        state[task_id] = 1
-        positions[task_id] = len(stack)
-        stack.append(task_id)
-        for dependency in graph[task_id]:
+    for root in graph:
+        if state.get(root, 0) != 0:
+            continue
+        state[root] = 1
+        positions[root] = len(stack)
+        stack.append(root)
+        frames = [(root, 0)]
+        while frames:
+            task_id, dependency_index = frames[-1]
+            dependencies = graph[task_id]
+            if dependency_index == len(dependencies):
+                frames.pop()
+                stack.pop()
+                del positions[task_id]
+                state[task_id] = 2
+                continue
+
+            frames[-1] = (task_id, dependency_index + 1)
+            dependency = dependencies[dependency_index]
             if state.get(dependency, 0) == 0:
-                visit(dependency)
+                state[dependency] = 1
+                positions[dependency] = len(stack)
+                stack.append(dependency)
+                frames.append((dependency, 0))
             elif state[dependency] == 1:
                 cycle = stack[positions[dependency] :] + [dependency]
                 key = _cycle_key(cycle)
@@ -294,13 +360,6 @@ def _cycle_issues(
                             cycle,
                         )
                     )
-        stack.pop()
-        del positions[task_id]
-        state[task_id] = 2
-
-    for task_id in graph:
-        if state.get(task_id, 0) == 0:
-            visit(task_id)
     return issues
 
 
