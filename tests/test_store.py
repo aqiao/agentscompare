@@ -79,6 +79,23 @@ EXPECTED_COLUMNS: dict[str, set[str]] = {
         "created_at",
     },
     "event": {"run_id", "sequence", "timestamp", "event_type", "payload", "raw_artifact_ref"},
+    "raw_event_line": {
+        "run_id",
+        "line_no",
+        "received_at",
+        "byte_offset",
+        "byte_length",
+        "sha256",
+    },
+    "event_conversion": {
+        "run_id",
+        "converter",
+        "converter_version",
+        "raw_sha256",
+        "events_sha256",
+        "event_count",
+        "generated_at",
+    },
     "artifact": {"id", "run_id", "kind", "path", "sha256", "size_bytes", "created_at"},
     "usage": {
         "id",
