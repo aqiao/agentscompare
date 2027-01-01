@@ -10,6 +10,10 @@ from agentscompare.adapters.kimi_profile import (
     load_kimi_profile,
     to_agent_profile,
 )
+from agentscompare.adapters.kimi_usage import (
+    KIMI_USAGE_PARSER_VERSION,
+    SUPPORTED_KIMI_VERSIONS,
+)
 from agentscompare.adapters.process import SubprocessAgentProcess, collect_from_control_dir
 from agentscompare.adapters.spi import (
     ADAPTER_SPI_VERSION,
@@ -43,6 +47,8 @@ __all__ = [
     "ADAPTER_SPI_VERSION",
     "FORBIDDEN_QUALITY_FIELDS",
     "KIMI_PROFILE_HASH_SCHEMA",
+    "KIMI_USAGE_PARSER_VERSION",
+    "SUPPORTED_KIMI_VERSIONS",
     "KimiAdapter",
     "KimiInvocation",
     "KimiProfile",
