@@ -874,6 +874,10 @@ def _add_worktree_to_index(
         *pathspecs,
         cwd=sandbox.repo_dir,
     )
+    for path in nested_files:
+        if path not in index_entries and path in ignored:
+            continue
+        _add_worktree_file(metadata, env, sandbox.repo_dir, path, run_id)
     current_tree = _checked_git(
         run_id, env, "无法写出属性还原候选树", git_dir, "write-tree"
     ).stdout.decode("ascii").strip()
@@ -886,10 +890,6 @@ def _add_worktree_to_index(
         current_tree,
         run_id,
     )
-    for path in nested_files:
-        if path not in index_entries and path in ignored:
-            continue
-        _add_worktree_file(metadata, env, sandbox.repo_dir, path, run_id)
 
 
 def _create_commit(
@@ -1004,6 +1004,7 @@ def collect_candidate(
             "--no-color",
             "--no-ext-diff",
             "--no-textconv",
+            "--ignore-submodules=none",
             sandbox.base_commit,
             tree,
         )
@@ -1024,6 +1025,7 @@ def collect_candidate(
             "--raw",
             "-z",
             "--no-renames",
+            "--ignore-submodules=none",
             sandbox.base_commit,
             tree,
             cwd=diff_work_tree,
@@ -1038,6 +1040,7 @@ def collect_candidate(
             "--numstat",
             "-z",
             "--no-renames",
+            "--ignore-submodules=none",
             sandbox.base_commit,
             tree,
             cwd=diff_work_tree,

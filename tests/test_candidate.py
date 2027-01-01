@@ -472,6 +472,50 @@ def test_unchanged_baseline_submodule_does_not_create_candidate(source_repo, tmp
 
 
 @pytest.mark.plan("A-14-AC1")
+def test_submodule_pointer_is_collected_when_gitmodules_ignores_changes(
+    source_repo, tmp_path
+):
+    add_baseline_submodule(source_repo, tmp_path)
+    gitmodules = source_repo / ".gitmodules"
+    gitmodules.write_text(
+        gitmodules.read_text(encoding="utf-8") + "\tignore = all\n",
+        encoding="utf-8",
+    )
+    git(source_repo, "add", ".gitmodules")
+    git(source_repo, "commit", "-m", "ignore submodule changes")
+    base = git(source_repo, "rev-parse", "HEAD")
+    sandbox = create_sandbox(source_repo, base, root=tmp_path / "sandboxes")
+    git(
+        sandbox.repo_dir,
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "update",
+        "--init",
+        "vendor/lib",
+    )
+    submodule = sandbox.repo_dir / "vendor" / "lib"
+    git(submodule, "config", "user.name", "Submodule Agent")
+    git(submodule, "config", "user.email", "agent@example.invalid")
+    (submodule / "library.txt").write_text("agent commit\n", encoding="utf-8")
+    git(submodule, "add", "library.txt")
+    git(submodule, "commit", "-m", "advance submodule")
+    agent_head = git(submodule, "rev-parse", "HEAD")
+
+    snapshot = collect(sandbox)
+
+    assert snapshot.has_changes is True
+    assert len(snapshot.files) == 1
+    assert snapshot.files[0].path == "vendor/lib"
+    assert snapshot.files[0].status == "M"
+    assert snapshot.files[0].old_mode == "160000"
+    assert snapshot.files[0].new_mode == "160000"
+    assert f"Subproject commit {agent_head}".encode() in snapshot.patch
+    clone = apply_patch(source_repo, snapshot.patch, tmp_path)
+    assert git(clone, "write-tree") == snapshot.tree
+
+
+@pytest.mark.plan("A-14-AC1")
 def test_uninitialized_baseline_submodule_with_agent_files_fails_collection(
     source_repo, tmp_path
 ):
@@ -564,6 +608,29 @@ def test_tracked_files_in_ignored_nested_repository_are_still_updated(source_rep
     assert [file.path for file in snapshot.files] == ["ignored-dir/pkg/tracked.txt"]
     assert b"changed" in snapshot.patch
     assert b"untracked.txt" not in snapshot.patch
+
+
+def test_nested_repository_preserves_checkout_converted_tracked_files(
+    source_repo, tmp_path
+):
+    (source_repo / ".gitattributes").write_text("*.bat text eol=crlf\n", encoding="utf-8")
+    nested = source_repo / "d"
+    nested.mkdir()
+    (nested / "a.bat").write_bytes(b"first\nsecond\n")
+    git(source_repo, "add", ".gitattributes", "d/a.bat")
+    git(source_repo, "commit", "-m", "CRLF file in nested directory")
+    base = git(source_repo, "rev-parse", "HEAD")
+    sandbox = create_sandbox(source_repo, base, root=tmp_path / "sandboxes")
+    assert (sandbox.repo_dir / "d" / "a.bat").read_bytes() == b"first\r\nsecond\r\n"
+    run_git("init", str(sandbox.repo_dir / "d"))
+
+    snapshot = collect(sandbox)
+
+    assert snapshot.has_changes is False
+    assert snapshot.commit is None
+    assert snapshot.branch is None
+    assert snapshot.files == ()
+    assert snapshot.patch == b""
 
 
 def test_replace_refs_cannot_hide_agent_commits(sandbox):

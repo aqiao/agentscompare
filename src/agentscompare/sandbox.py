@@ -63,8 +63,21 @@ def _root_path(root: Path | None) -> Path:
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
-    for name in _GIT_ENV_VARS:
-        env.pop(name, None)
+    for name in tuple(env):
+        if name in _GIT_ENV_VARS or name == "GIT_CONFIG_PARAMETERS" or name.startswith(
+            "GIT_CONFIG_"
+        ):
+            env.pop(name, None)
+    env.update(
+        {
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_SYSTEM": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_COUNT": "0",
+            "GIT_ATTR_NOSYSTEM": "1",
+            "GIT_OPTIONAL_LOCKS": "0",
+        }
+    )
     try:
         return subprocess.run(
             ["git", "-C", str(repo), *args],
