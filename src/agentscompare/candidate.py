@@ -693,7 +693,9 @@ def _add_worktree_files(
                 f"无法读取候选文件 {relative}：{exc}",
                 {"run_id": run_id, "stderr": str(exc)[-4000:]},
             ) from exc
-        if stat.S_ISREG(mode) and "\n" not in relative:
+        if stat.S_ISREG(mode) and not (
+            relative.startswith('"') or "\n" in relative or relative.endswith("\r")
+        ):
             git_mode = "100755" if mode & stat.S_IXUSR else "100644"
             batch.append((relative, git_mode))
         else:

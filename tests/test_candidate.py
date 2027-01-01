@@ -880,6 +880,28 @@ def test_new_files_are_batched_except_symlinks_and_newline_paths(
     assert worktree_state(clone) == worktree_state(sandbox.repo_dir)
 
 
+@pytest.mark.plan("A-14-AC1")
+def test_batch_paths_preserve_quoted_and_carriage_return_names(
+    sandbox, source_repo, tmp_path
+):
+    contents = {
+        "a": b"OTHER\n",
+        '"a".txt': b"REAL\n",
+        '"x': b"quoted\n",
+        "icon": b"plain icon\n",
+        "icon\r": b"carriage return icon\n",
+    }
+    for name, content in contents.items():
+        (sandbox.repo_dir / name).write_bytes(content)
+
+    snapshot = collect(sandbox)
+    clone = apply_patch(source_repo, snapshot.patch, tmp_path)
+
+    assert {file.path for file in snapshot.files} == set(contents)
+    assert worktree_state(clone) == worktree_state(sandbox.repo_dir)
+    assert git(clone, "write-tree") == snapshot.tree
+
+
 def test_only_owner_execute_bit_makes_new_file_executable(sandbox):
     path = sandbox.repo_dir / "group-executable.sh"
     path.write_text("#!/bin/sh\n", encoding="utf-8")
