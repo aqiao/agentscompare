@@ -1,0 +1,6 @@
+{"type":"context.append_message","agentId":"main","message":{"role":"user","origin":{"kind":"injection","variant":"tool_change"},"content":[{"type":"text","text":"<tools_added>\n- Read\n- Write\n</tools_added>"}]}}
+{"type":"context.append_message","agentId":"main","message":{"role":"user","origin":{"kind":"injection","variant":"tool_change"},"content":[{"type":"text","text":"<tools_removed>\n- Read\n</tools_removed>\n<tools_added>\nRead\n</tools_added>"}]}}
+{"type":"context.append_message","agentId":"main","message":{"role":"user","origin":{"kind":"injection","variant":"tool_change"},"content":[{"type":"text","text":"<tools_removed>\n- Read\n- Write\n</tools_removed>"}]}}
+{"type":"profile.bind","agentId":"main","activeToolNames":["Read","Write"],"systemPrompt":"fold announcements"}
+{"type":"plugin.session_start","agentId":"main","content":null}
+{"type":"tools.settled","agentId":"main","tools":[{"name":"Read"},{"name":"Write"}]}

@@ -1,0 +1,1 @@
+{"type":"context.append_message","agentId":"main","message":{"role":"user","origin":{"kind":"user"},"content":[{"type":"text","text":"Unexpected user-level SKILL.md content was injected"}]}}

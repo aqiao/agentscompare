@@ -1,0 +1,4 @@
+{"type":"tool_select.initialized","agentId":"main","tools":[{"name":"a12_marker_tool","source":"builtin","origin":"A12_MCP_CONTROL_6P2LM"}]}
+{"type":"profile.bind","agentId":"main","activeToolNames":["Read","Write"],"systemPrompt":"audit catalog"}
+{"type":"plugin.session_start","agentId":"main","content":null}
+{"type":"tools.settled","agentId":"main","tools":[{"name":"Read"},{"name":"Write"}]}
