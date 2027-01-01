@@ -8,13 +8,14 @@ from __future__ import annotations
 import sys
 from dataclasses import asdict
 from pathlib import Path
-from typing import NoReturn
+from typing import Annotated, NoReturn
 
 import typer
 import typer.main
 
 from agentscompare import __version__, paths, store
 from agentscompare.errors import AgentsCompareError
+from agentscompare.metering import collect_run_usage
 from agentscompare.output import emit_error, emit_ok
 from agentscompare.pricebook import load_price_book
 from agentscompare.projects import register_project
@@ -40,6 +41,8 @@ task_app = typer.Typer(help="校验、查询和批准 Task。")
 app.add_typer(task_app, name="task")
 pricebook_app = typer.Typer(help="校验版本化价目表。")
 app.add_typer(pricebook_app, name="pricebook")
+usage_app = typer.Typer(help="采集 Run 级用量并生成成本记录。")
+app.add_typer(usage_app, name="usage")
 
 
 @app.callback(invoke_without_command=True)
@@ -140,6 +143,25 @@ def pricebook_validate(ctx: typer.Context, path: Path) -> None:
             "item_count": len(book.items),
         },
     )
+
+
+@usage_app.command("collect")
+def usage_collect(
+    ctx: typer.Context,
+    run_id: Annotated[str, typer.Option("--run", help="已结束的 Run ID。")],
+    price_book: Annotated[
+        Path | None, typer.Option("--price-book", help="价目表 YAML 文件。")
+    ] = None,
+) -> None:
+    """采集 Run 的原生用量，归档证据并按价目表计算标价成本。"""
+    conn = store.connect(store.default_db_path())
+    try:
+        store.migrate(conn)
+        result = collect_run_usage(conn, run_id, price_book_path=price_book)
+    finally:
+        conn.close()
+
+    _emit_data(ctx, result.to_dict())
 
 
 @task_app.command("approve")
