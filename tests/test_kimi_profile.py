@@ -66,12 +66,20 @@ def test_controlled_profile_layout_and_metadata():
 
     with profile.config_file.open("rb") as stream:
         config = tomllib.load(stream)
+    assert config["providers"]["managed:kimi-code"] == {
+        "type": "kimi",
+        "base_url": "https://api.kimi.com/coding/v1",
+        "oauth": {"storage": "file", "key": "kimi-code"},
+    }
+    assert config["models"][MODEL] == {
+        "provider": "managed:kimi-code",
+        "model": "k3.2-flash",
+        "max_context_size": 1048576,
+        "capabilities": ["thinking", "always_thinking", "image_in", "video_in", "tool_use"],
+    }
     rules = config["permission"]["rules"]
     assert all(rule["decision"] == "deny" for rule in rules)
-    patterns = {rule["pattern"] for rule in rules}
-    assert {"Bash", "WebSearch", "FetchURL"} <= patterns
-    for tool in profile.tool_allowlist:
-        assert {f"{tool}(/**)", f"{tool}(**/../**)", f"{tool}(~/**)"} <= patterns
+    assert {rule["pattern"] for rule in rules} == {"Bash", "WebSearch", "FetchURL"}
 
 
 @pytest.mark.plan("A-12-AC1")
@@ -149,6 +157,55 @@ def test_profile_symlinks_are_invalid_during_load_and_hash(profile_root, tmp_pat
     assert caught.value.code == "kimi_profile_invalid"
     with pytest.raises(AgentsCompareError) as caught:
         effective_config_hash(profile, model=MODEL, kimi_version=VERSION)
+    assert caught.value.code == "kimi_profile_invalid"
+
+
+@pytest.mark.parametrize("mutation", ["agent", "config", "skill", "env"])
+def test_profile_changes_after_load_are_rejected_without_mixed_hash(
+    profile_root, tmp_path, mutation
+):
+    profile = load_kimi_profile(profile_root)
+    if mutation == "agent":
+        with profile.agent_file.open("a", encoding="utf-8") as stream:
+            stream.write("\nChanged after loading.\n")
+    elif mutation == "config":
+        with profile.config_file.open("a", encoding="utf-8") as stream:
+            stream.write("\n# Changed after loading\n")
+    elif mutation == "skill":
+        (profile.skills_dir / "new-skill.txt").write_text("changed", encoding="utf-8")
+    else:
+        manifest = profile_root / "profile.yaml"
+        manifest.write_text(
+            manifest.read_text(encoding="utf-8").replace(
+                'KIMI_DISABLE_TELEMETRY: "1"', 'KIMI_DISABLE_TELEMETRY: "0"', 1
+            ),
+            encoding="utf-8",
+        )
+    home = tmp_path / "run-home"
+
+    with pytest.raises(AgentsCompareError) as caught:
+        effective_config_hash(profile, model=MODEL, kimi_version=VERSION)
+    assert caught.value.code == "kimi_profile_invalid"
+    with pytest.raises(AgentsCompareError) as caught:
+        build(profile, home, credentials_source=tmp_path / "empty-default-data")
+    assert caught.value.code == "kimi_profile_invalid"
+    assert not home.exists()
+
+
+def test_invocation_detects_profile_change_during_home_preparation(
+    profile_root, tmp_path, monkeypatch
+):
+    profile = load_kimi_profile(profile_root)
+
+    def change_profile(source, home):
+        with profile.config_file.open("a", encoding="utf-8") as stream:
+            stream.write("\n# Changed during preparation\n")
+
+    monkeypatch.setattr(kimi_profile, "_copy_login_credentials", change_profile)
+
+    with pytest.raises(AgentsCompareError) as caught:
+        build(profile, tmp_path / "run-home")
+
     assert caught.value.code == "kimi_profile_invalid"
 
 

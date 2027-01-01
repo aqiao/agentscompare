@@ -7,6 +7,12 @@ https://www.kimi.com/code/docs/en/kimi-code-cli/configuration/data-locations.htm
 ``build_kimi_invocation`` 的可选 ``credentials_source`` 是登录凭据的数据根目录。
 缺省时优先使用 ``base_env["KIMI_CODE_HOME"]``，否则使用 ``~/.kimi-code``；
 只读取并复制该目录下 ``credentials/`` 的直接子级 ``*.json`` 文件。
+受控 ``config.toml`` 提供非敏感的 managed provider、固定模型和 OAuth 引用；
+OAuth 密钥只存在于复制后的凭据文件中，不参与有效配置哈希。
+
+Kimi 2.11.1 实测会在权限匹配前把文件工具的相对路径解析为绝对路径，
+因此不能用 ``/**`` 等无根规则同时允许仓库内文件并拒绝仓库外文件。
+受控配置只禁用 shell 和网络工具，工作区边界由平台沙箱与路径审计负责。
 """
 
 from __future__ import annotations
@@ -16,7 +22,7 @@ import json
 import os
 import shutil
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePath
 from typing import Any
 
@@ -53,6 +59,7 @@ class KimiProfile:
     env: Mapping[str, str]
     tool_allowlist: tuple[str, ...]
     runtime_tools: tuple[str, ...]
+    _file_digests: tuple[tuple[str, str], ...] = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -102,6 +109,24 @@ def _profile_files(root: Path) -> list[Path]:
                 else:
                     raise _invalid("Kimi profile 只支持普通文件和目录", path=relative)
     return files
+
+
+def _hash_profile_files(root: Path) -> tuple[tuple[str, str], ...]:
+    digests = []
+    for path in _profile_files(root):
+        try:
+            content = path.read_bytes()
+        except OSError as exc:
+            relative = path.relative_to(root).as_posix()
+            raise _invalid("无法读取 Kimi profile 文件", path=relative) from exc
+        digests.append((path.relative_to(root).as_posix(), hashlib.sha256(content).hexdigest()))
+    return tuple(sorted(digests))
+
+
+def _verified_file_digests(profile: KimiProfile) -> tuple[tuple[str, str], ...]:
+    if _hash_profile_files(profile.root) != profile._file_digests:
+        raise _invalid("Kimi profile 在加载后发生变化，必须重新加载", path=str(profile.root))
+    return profile._file_digests
 
 
 def _profile_path(root: Path, value: Any, field: str) -> Path:
@@ -158,7 +183,7 @@ def load_kimi_profile(root: Path | None = None) -> KimiProfile:
     )
     if not profile_root.is_dir():
         raise _not_found(profile_root)
-    _profile_files(profile_root)
+    file_digests = _hash_profile_files(profile_root)
 
     manifest_file = profile_root / "profile.yaml"
     if not manifest_file.is_file():
@@ -205,6 +230,7 @@ def load_kimi_profile(root: Path | None = None) -> KimiProfile:
         env=dict(env),
         tool_allowlist=tool_allowlist,
         runtime_tools=runtime_tools,
+        _file_digests=file_digests,
     )
 
 
@@ -217,15 +243,10 @@ def effective_config_hash(
     profile: KimiProfile, *, model: str, kimi_version: str | None
 ) -> str:
     _require_model(model)
-    files = []
-    for path in _profile_files(profile.root):
-        files.append(
-            {
-                "path": path.relative_to(profile.root).as_posix(),
-                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-            }
-        )
-    files.sort(key=lambda item: item["path"])
+    files = [
+        {"path": path, "sha256": digest}
+        for path, digest in _verified_file_digests(profile)
+    ]
     effective_config = {
         "schema": KIMI_PROFILE_HASH_SCHEMA,
         "profile_name": profile.name,
@@ -266,7 +287,7 @@ def build_kimi_invocation(
     base_env: Mapping[str, str] | None = None,
     credentials_source: Path | None = None,
 ) -> KimiInvocation:
-    _require_model(model)
+    config_hash = effective_config_hash(profile, model=model, kimi_version=kimi_version)
     requested_home = kimi_home.expanduser()
     if requested_home.is_symlink():
         raise _invalid("Kimi Run 数据目录不能是符号链接", field="kimi_home")
@@ -306,14 +327,13 @@ def build_kimi_invocation(
     shutil.copyfile(profile.config_file, config_target)
     config_target.chmod(0o600)
     _copy_login_credentials(source, kimi_home)
+    _verified_file_digests(profile)
 
     return KimiInvocation(
         argv=argv,
         env=env,
         kimi_home=kimi_home,
-        effective_config_hash=effective_config_hash(
-            profile, model=model, kimi_version=kimi_version
-        ),
+        effective_config_hash=config_hash,
     )
 
 
