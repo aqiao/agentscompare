@@ -3,8 +3,8 @@
 | 项目 | 内容 |
 |---|---|
 | 文档状态 | Draft，供评审 |
-| 版本 | v0.3 |
-| 日期 | 2026-12-16 |
+| 版本 | v0.4 |
+| 日期 | 2027-01-01 |
 | 对应需求 | `control/requirements/requirements.md` v0.3 |
 | 相关文档 | `control/metrics/metrics.md`、`control/research/orca-evaluation.md` |
 | 架构范围 | 本地 MVP，兼顾后续团队化和自动路由 |
@@ -16,6 +16,7 @@
 | v0.1 | 初稿 |
 | v0.2 | Kiro Adapter 改为基于 `kiro-cli` headless；评测器 P0 即使用 L2 隔离；沙箱移出平台工作区；新增干净 Agent 配置、顺序比较和路径审计；新增隐藏测试管理；新增 Usage、CostRecord、PriceBook、AccountSnapshot 实体和 Metering 组件；Run 状态机去掉 `verifying`；Adapter 结果拆成三个独立维度；报告改为静态 HTML/JSON；新增与 Orca 的关系和 ADR-010 至 ADR-013 |
 | v0.3 | 明确不基于 Orca 实现（ADR-010）；新增 ComparisonRound 和 HumanIntervention 实体、分轮淘汰流程和预算检查；新增 ADR-014 至 ADR-016 |
+| v0.4 | A-11 探查结论：Kimi 2.11.1 非交互参数和写文件权限、会话定位、Run 级用量主数据源及降级规则；修正受控 profile 与跨会话状态隔离措施 |
 
 ## 1. 架构目标
 
@@ -559,24 +560,29 @@ supports_clean_profile
 - ACP 会话；
 - 会话导出和恢复能力。
 
-适配器负责保存 Kimi 原始输出，再转换为标准事件。自动执行模式只在符合策略的沙箱中使用，不能把 CLI 的“自动批准”（`--yolo`、`--auto`）当作安全隔离。
+适配器负责保存 Kimi 原始输出，再转换为标准事件。本机探查版本为 `kimi 2.11.1`（A-11，2027-01-01）。非交互写文件使用 `-p` 默认的 auto 权限模式，常规写文件不需要额外权限参数；`-p` 与 `--yolo`、`--auto`、`--plan` 冲突，不能组合。自动批准不构成安全隔离，权限边界由受控 agent 工具集、配置 deny 规则和平台沙箱共同提供。
 
-本机版本 `kimi 2.1.1`，可用参数：
+探查确认的非交互命令为：
 
 ```text
-kimi -p <prompt> --output-format stream-json -m <model>
-     [--plan] [--agent-file <path>] [--skills-dir <dir>]
-kimi acp
+kimi -m <固定模型> -p <prompt> --output-format stream-json \
+     --agent-file <受控agent文件> --skills-dir <受控技能目录>
 ```
 
-用量：
+会话 ID 从 stdout 末尾 `session.resume_hint` 的 `session_id` 字段获取。默认会话目录为 `<HOME>/.kimi-code/sessions/<workspaceId>/<sessionId>/`；目录名和 `state.json` 的 `id` 均与该会话 ID 一致，主 Agent 记录位于 `agents/main/wire.jsonl`。设置 `KIMI_CODE_HOME` 时，用该数据根替换 `<HOME>/.kimi-code`。
+
+用量（Kimi 2.11.1）：
 
 | 用途 | 来源 | 内容 |
 |---|---|---|
-| Run 级 | 每次模型响应的 `usage`，来自 stream-json 或 `~/.kimi-code` 会话记录 | `input_tokens`、`output_tokens`、`cache_read_tokens` |
+| Run 级主数据源 | `session_file`：主 Agent `agents/main/wire.jsonl` 中的 `usage.record`；有子 Agent 时汇总所有相关 `agents/*/wire.jsonl` | 每次模型请求一条记录，含模型名及 `inputOther`、`output`、`inputCacheRead`、`inputCacheCreation` |
+| Run 级文件内备用 | 同一 `wire.jsonl` 的 `context.append_loop_event` 内 `event.usage` | 与对应 `usage.record` 数值相同，只用于一致性检查和恢复，不与主数据源重复相加 |
+| Run 级事件流 | `stream`：`stream-json` stdout | 本次成功写文件场景没有 `usage`；只作为事件、会话 ID 和完成状态来源，不能作为 token 备用来源 |
 | 对账 | Kimi Code `GET /coding/v1/usages`（第三方文档记载，需核实）；开放平台 `GET /v1/users/me/balance`（仅按量 API key） | 额度窗口百分比；余额 |
 
-Kimi Code 与 Kimi 会员共用额度，对账时日常网页使用会混入，评测建议使用专用账号。
+标准字段映射为 `inputOther` → `input_tokens`（不含缓存分项）、`output` → `output_tokens`、`inputCacheRead` → `cache_read_tokens`、`inputCacheCreation` → `cache_creation_tokens`。需要总输入量时，按每条记录汇总 `inputOther + inputCacheRead + inputCacheCreation`。原始记录中缺失的缓存字段应保留缺失事实；汇总时若按 0 处理，必须明确这是汇总规则。会话格式按 Kimi 版本固定解析器并保存原始文件。
+
+会话文件缺失或无法解析时，A-15 将该 Run 的 token 用量记为 `unavailable` 并记录原因，不从回复文本估算。专用账号、严格顺序执行时可另存 `balance_delta` 用于账户级对账，但它不替代 `session_file`，也不是已验证的独立 Run token 来源。Kimi Code 与 Kimi 会员共用额度，对账时日常网页使用会混入，评测建议使用专用账号。
 
 ### 8.4 Kiro Adapter
 
@@ -634,8 +640,8 @@ Agent 二进制或应用版本
 
 横向比较时，执行侧在 L1 隔离下采取以下措施：
 
-1. **受控 profile。** 每个 Agent 使用 `control/agent-profiles/` 中的配置：Kiro 用 `--agent`，Kimi 用 `--agent-file` 和 `--skills-dir`。不加载用户级 steering、hooks、MCP、插件和技能。
-2. **关闭跨会话状态。** 关闭记忆、知识索引和代码索引的持久化（Kiro V3 headless 默认开启 knowledge 和 code intelligence，需在设置中关闭）。
+1. **受控 profile。** 每个 Agent 使用 `control/agent-profiles/` 中的配置：Kiro 用 `--agent`；Kimi 每次 Run 使用新的 `KIMI_CODE_HOME` 隔离用户配置、技能、插件和 MCP，并显式传 `--agent-file` 和 `--skills-dir`。`--skills-dir` 替换自动发现的用户级和项目级技能目录；通用 `~/.agents` 仍位于真实 OS home，因此不能省略该参数。`--agent-file` 只选择主 Agent 及其 prompt/工具集，不是用户插件或 MCP 的全局清理开关；项目内 `.kimi-code/mcp.json` 通过干净基线审查和信任策略控制。已安装用户资源时的完全屏蔽仍需 A-12 用标记技能、插件和 MCP 做正向验证。
+2. **隔离跨会话状态。** Kimi 2.11.1 探查未发现关闭所有会话持久化、长期记忆或代码索引的统一开关。每次 Run 使用全新 `KIMI_CODE_HOME`，启动新会话且不用 `-c`/`-S`，避免读取旧会话和用户级跨项目状态；权威会话记录仍会保存，产物回收后删除临时数据根。`KIMI_CODE_PERSISTENCE_MINIDB_READMODEL=0` 只关闭派生的 SQLite session read model，不关闭权威会话记录。Kiro V3 headless 默认开启 knowledge 和 code intelligence，需在设置中关闭其持久化。
 3. **沙箱路径。** 放在平台工作区外，路径含随机部分；同一路径不复用，避免 Agent 按工作区路径关联到旧会话。
 4. **顺序执行。** 同一比较组内的 Run 依次执行，重复试验时交替次序，`run_order` 写入 Run。前一个 Run 结束后，其沙箱移入评测器私有区域或改为实现 Agent 不可读，再启动下一个。
 5. **路径审计。** Run 结束后扫描工具调用事件中的路径和命令，访问沙箱外路径的写入 `path-audit.json`，报告显示违规数。

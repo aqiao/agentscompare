@@ -44,7 +44,7 @@
 | D-01 | 平台实现语言和工具链 | Python 3.12+（本机为 3.14.3），uv 管理依赖，pytest 测试，ruff 检查，标准库 `sqlite3`，CLI 用 Typer。理由：统计计算（自助法重抽样）和后续 DuckDB 分析在 Python 生态最方便；Agent 都是外部 CLI，语言不影响接入 | 已确认 |
 | D-02 | 平台代码位置 | 放在外层仓库根目录：`pyproject.toml`、`src/agentscompare/`、`tests/`、`scripts/`。`projects/` 只放被评测项目 | 已确认 |
 | D-03 | Requirement 和 Task 规格文件格式 | YAML，每个 Requirement 一个文件，Task 内嵌或同目录 | 已确认 |
-| D-04 | Kimi 非交互模式下的写文件权限参数 | 由 A-11 探查确定，不预设 | 待 A-11 |
+| D-04 | Kimi 非交互模式下的写文件权限参数 | 不传 `--yolo` 或 `--auto`；使用 `kimi -m <固定模型> -p <prompt> --output-format stream-json --agent-file <受控agent文件> --skills-dir <受控技能目录>`。`-p` 默认 auto 并自动批准常规文件操作，权限边界由受控 agent 工具集、配置 deny 规则和平台沙箱共同提供 | 已确认（A-11） |
 | P-01 | 现有文档先提交到 `main` | 所有细化项分支从包含这些文档的 `main` 创建 | 已完成（`829edca`） |
 | P-02 | 关联 GitHub Project `agentscompare` | 每个细化项一个 Issue，加入该 Project（4.4 节） | 已完成：Issue #1 至 #18，Milestone `Phase A` |
 
