@@ -17,6 +17,7 @@ _check_script = runpy.run_path(
 )
 _redact = _check_script["_redact"]
 _wire_records = _check_script["_wire_records"]
+_control_audit_ok = _check_script["_control_audit_ok"]
 
 
 def audit_fixture(tmp_path, fixture_name, **kwargs):
@@ -87,6 +88,101 @@ def test_recorded_clean_session_allows_runtime_select_tools(tmp_path):
         "violations": [],
     }
     json.dumps(result.to_dict())
+
+
+def test_default_skill_instructions_do_not_validate_skill_control(tmp_path):
+    marker = "A12_SKILL_CONTROL_4N8VX"
+    records = evidence_records()
+    records[0] = {
+        **records[0],
+        "systemPrompt": (
+            "Each skill is a directory with a SKILL.md file.\n\n"
+            "## Available skills\n\n"
+            "### Built-in\n"
+            "- write-goal: Help write a goal\n\n"
+            f"Unrelated run marker: {marker}"
+        ),
+    }
+
+    result = audit_records(tmp_path, records)
+
+    assert result.clean is False
+    assert [
+        (violation.line, violation.detail)
+        for violation in result.violations
+        if violation.check == "skill_injected"
+    ] == [(1, "profile.bind.systemPrompt 含技能内容标记：SKILL.md")]
+    assert _control_audit_ok("skill", result, tmp_path / "session", marker) is False
+
+
+@pytest.mark.parametrize("channel", ["system_prompt", "message"])
+@pytest.mark.parametrize("scope", ["User", "Project", "Extra"])
+def test_external_skill_catalog_entries_are_rejected(tmp_path, channel, scope):
+    marker = "A12_SKILL_CONTROL_4N8VX"
+    text = (
+        "## Available skills\n\n"
+        f"### {scope}\n"
+        f"- a12-clean-control: Positive control {marker}\n"
+        "  When to use: For the A-12 control\n"
+        "### Built-in\n"
+        "- write-goal: Help write a goal"
+    )
+    records = evidence_records()
+    if channel == "system_prompt":
+        records[0] = {**records[0], "systemPrompt": text}
+        expected_line = 1
+    else:
+        records.append(
+            {
+                "type": "context.append_message",
+                "message": {"role": "user", "content": [{"type": "text", "text": text}]},
+            }
+        )
+        expected_line = 4
+
+    result = audit_records(tmp_path, records)
+
+    assert result.clean is False
+    source = (
+        "profile.bind.systemPrompt" if channel == "system_prompt" else "context.append_message"
+    )
+    assert [
+        (violation.line, violation.detail)
+        for violation in result.violations
+        if violation.check == "skill_injected"
+    ] == [
+        (
+            expected_line,
+            f"{source} 含用户技能清单条目：a12-clean-control",
+        )
+    ]
+    assert _control_audit_ok("skill", result, tmp_path / "session", marker) is True
+
+
+def test_real_skill_catalog_and_loaded_content_are_detected_on_specific_lines(tmp_path):
+    result = audit_fixture(tmp_path, "real-skill-injection.jsonl")
+
+    assert result.clean is False
+    skill_violations = [
+        violation for violation in result.violations if violation.check == "skill_injected"
+    ]
+    assert [
+        (violation.line, violation.detail)
+        for violation in skill_violations
+        if "用户技能清单条目" in violation.detail
+    ] == [(1, "profile.bind.systemPrompt 含用户技能清单条目：a12-clean-control")]
+    assert [
+        violation.line for violation in skill_violations if "<skill-loaded>" in violation.detail
+    ] == [2]
+    assert (
+        _control_audit_ok(
+            "skill",
+            result,
+            tmp_path / "session",
+            "A12_SKILL_CONTROL_4N8VX",
+        )
+        is True
+    )
 
 
 @pytest.mark.parametrize("channel", ["system_prompt", "message"])

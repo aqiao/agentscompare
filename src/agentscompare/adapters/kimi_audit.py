@@ -47,7 +47,12 @@ _ANNOUNCEMENT_TAG_RE = re.compile(
     r"^[ \t]*</?tools_(?:added|removed)\b[^>]*>", re.IGNORECASE | re.MULTILINE
 )
 _TOOL_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.:-]*")
-_SKILL_CONTENT_RE = re.compile(r"SKILL\.md|<(?:kimi-)?skill-loaded\b", re.IGNORECASE)
+_SKILL_PATH_RE = re.compile(r"SKILL\.md", re.IGNORECASE)
+_SKILL_LOADED_RE = re.compile(r"<(?:kimi-)?skill-loaded\b", re.IGNORECASE)
+_SKILL_HEADING_RE = re.compile(r"^[ \t]{0,3}#{1,6}[ \t]+(.+?)[ \t]*$")
+_SKILL_ENTRY_RE = re.compile(
+    r"^[ \t]*[-*+][ \t]+`?([A-Za-z0-9][A-Za-z0-9_.-]*)`?[ \t]*:"
+)
 _PLUGIN_CONTENT_RE = re.compile(
     r"^[ \t]*\# Plugin Instructions[ \t]*$|<!--[ \t]*From:[ \t]*plugin\b"
     r"|<plugin_session_start\b",
@@ -144,6 +149,31 @@ def _tool_names(record: dict[str, Any]) -> tuple[str, ...] | None:
 
 def _message_text(message: Any) -> str:
     return "\n".join(_strings(message))
+
+
+def _skill_content_markers(text: str) -> tuple[str, ...]:
+    markers = []
+    if _SKILL_PATH_RE.search(text):
+        markers.append("SKILL.md")
+    if _SKILL_LOADED_RE.search(text):
+        markers.append("<skill-loaded>")
+    return tuple(markers)
+
+
+def _skill_catalog_entries(text: str) -> tuple[str, ...]:
+    entries = []
+    in_external_scope = False
+    for line in text.splitlines():
+        heading = _SKILL_HEADING_RE.match(line)
+        if heading is not None:
+            title = heading.group(1).rstrip("#").strip().casefold()
+            in_external_scope = title in {"user", "project", "extra"}
+            continue
+        if in_external_scope:
+            entry = _SKILL_ENTRY_RE.match(line)
+            if entry is not None:
+                entries.append(entry.group(1))
+    return tuple(dict.fromkeys(entries))
 
 
 def _loadable_meta(message: Any) -> Iterable[tuple[str, Any]]:
@@ -266,12 +296,23 @@ def audit_kimi_session(
                             "profile.bind.activeToolNames 与受控 agent allowlist 不一致",
                         )
                 system_prompt = str(record.get("systemPrompt", ""))
-                if _SKILL_CONTENT_RE.search(system_prompt):
+                skill_markers = _skill_content_markers(system_prompt)
+                if skill_markers:
                     violate(
                         relative,
                         line_number,
                         "skill_injected",
-                        "profile.bind.systemPrompt 含技能内容标记",
+                        "profile.bind.systemPrompt 含技能内容标记："
+                        + ", ".join(skill_markers),
+                    )
+                skill_entries = _skill_catalog_entries(system_prompt)
+                if skill_entries:
+                    violate(
+                        relative,
+                        line_number,
+                        "skill_injected",
+                        "profile.bind.systemPrompt 含用户技能清单条目："
+                        + ", ".join(skill_entries),
                     )
                 if _PLUGIN_CONTENT_RE.search(system_prompt):
                     violate(
@@ -357,12 +398,22 @@ def audit_kimi_session(
             if record_type == "context.append_message":
                 message = record.get("message")
                 text = _message_text(message)
-                if _SKILL_CONTENT_RE.search(text):
+                skill_markers = _skill_content_markers(text)
+                if skill_markers:
                     violate(
                         relative,
                         line_number,
                         "skill_injected",
-                        "context.append_message 含技能内容标记",
+                        "context.append_message 含技能内容标记：" + ", ".join(skill_markers),
+                    )
+                skill_entries = _skill_catalog_entries(text)
+                if skill_entries:
+                    violate(
+                        relative,
+                        line_number,
+                        "skill_injected",
+                        "context.append_message 含用户技能清单条目："
+                        + ", ".join(skill_entries),
                     )
                 if _PLUGIN_CONTENT_RE.search(text):
                     violate(

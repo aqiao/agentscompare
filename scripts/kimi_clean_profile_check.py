@@ -15,7 +15,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from agentscompare.adapters.kimi_audit import audit_kimi_session
+from agentscompare.adapters.kimi_audit import SessionAuditResult, audit_kimi_session
 from agentscompare.adapters.kimi_profile import build_kimi_invocation, load_kimi_profile
 from agentscompare.errors import AgentsCompareError
 from agentscompare.paths import sandbox_root, workspace_root
@@ -239,6 +239,25 @@ def _observations(session_dir: Path | None, marker: str) -> list[dict[str, Any]]
     return observations
 
 
+def _control_audit_ok(
+    label: str,
+    audit: SessionAuditResult,
+    session_dir: Path | None,
+    marker: str,
+) -> bool:
+    if label != "skill":
+        return bool(CONTROL_CHECKS[label] & {item.check for item in audit.violations})
+    marked_locations = {
+        (item["file"], item["line"]) for item in _marked_records(session_dir, marker)
+    }
+    return any(
+        violation.check == "skill_injected"
+        and (violation.file, violation.line) in marked_locations
+        and ("用户技能清单条目" in violation.detail or "<skill-loaded>" in violation.detail)
+        for violation in audit.violations
+    )
+
+
 def _announcement_records(session_dir: Path | None) -> list[dict[str, Any]]:
     records = []
     for file, line, record in _wire_records(session_dir) or ():
@@ -432,7 +451,9 @@ def run_check(
             result["audit"] = audit.to_dict()
             result["expected_audit_checks"] = sorted(CONTROL_CHECKS[label])
             result["observed_audit_checks"] = sorted(observed_checks)
-            result["audit_ok"] = bool(CONTROL_CHECKS[label] & observed_checks)
+            result["audit_ok"] = _control_audit_ok(
+                label, audit, session_dir, MARKERS[label]
+            )
             if label == "mcp":
                 announcement_records = _announcement_records(session_dir)
                 result["announcement_count"] = len(announcement_records)
