@@ -1,0 +1,14 @@
+# 仅用于端到端自动化测试的虚构价目表。
+version: e2e-fake-2027.01
+effective_from: 2027-01-01
+currency: USD
+source: "Fake Adapter end-to-end test fixture"
+items:
+  - provider: fake
+    model: fake-model
+    charge_type: usage
+    unit: token
+    per: 1000000
+    prices:
+      input: "10"
+      output: "20"

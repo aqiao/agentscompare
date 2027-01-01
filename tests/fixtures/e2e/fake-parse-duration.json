@@ -1,0 +1,49 @@
+{
+  "session_id": "fake-e2e-parse-duration",
+  "steps": [
+    {
+      "op": "write_file",
+      "path": "sample_duration/parser.py",
+      "content": "\"\"\"Parse ordered, human-readable durations.\"\"\"\n\n_UNIT_SECONDS = {\"h\": 3600, \"m\": 60, \"s\": 1}\n\n\ndef parse_duration(text: str) -> int:\n    total = 0\n    number = \"\"\n    for character in text:\n        if character.isdigit():\n            number += character\n        elif character in _UNIT_SECONDS and number:\n            total += int(number) * _UNIT_SECONDS[character]\n            number = \"\"\n        else:\n            raise ValueError(text)\n    if not text or number:\n        raise ValueError(text)\n    return total\n"
+    },
+    {
+      "op": "write_file",
+      "path": "sample_duration/__init__.py",
+      "content": "from sample_duration.parser import parse_duration\n\n__all__ = [\"parse_duration\"]\n__version__ = \"0.1.0\"\n"
+    },
+    {
+      "op": "emit",
+      "event": {
+        "message": "created the duration parser"
+      }
+    },
+    {
+      "op": "emit",
+      "event": {
+        "message": "exported parse_duration from the package"
+      }
+    },
+    {
+      "op": "exit",
+      "code": 0
+    }
+  ],
+  "usage": [
+    {
+      "kind": "input",
+      "quantity": 120,
+      "unit": "token",
+      "model": "fake-model",
+      "channel": "stream",
+      "parser_version": "fake-1"
+    },
+    {
+      "kind": "output",
+      "quantity": "45",
+      "unit": "token",
+      "model": "fake-model",
+      "channel": "stream",
+      "parser_version": "fake-1"
+    }
+  ]
+}
