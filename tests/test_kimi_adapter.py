@@ -425,13 +425,13 @@ def run_context(tmp_path, monkeypatch):
         "(id, version, requirement_id, requirement_version, title, goal, non_goals, "
         "base_commit, depends_on, acceptance_spec, verification_spec, task_class, "
         "size_class, comparison_grade, budget_spec, status, created_at) "
-        "VALUES ('t1', 1, 'r1', 1, 'T', 'g', '[]', ?, '[]', '[]', '{}', "
+        "VALUES ('kimi-task', 1, 'r1', 1, 'T', 'g', '[]', ?, '[]', '[]', '{}', "
         "'feature', 'S', 0, '{}', 'ready', '2027-01-01T00:00:00Z')",
         (base_commit,),
     )
     yield SimpleNamespace(
         conn=conn,
-        task_id="t1",
+        task_id="kimi-task",
         runtime_dir=tmp_path / "runtime",
         sandbox_root=tmp_path / "run-sandboxes",
     )

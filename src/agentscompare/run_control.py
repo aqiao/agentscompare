@@ -5,17 +5,14 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-import subprocess
-import tempfile
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
 
-from agentscompare import artifacts, leases, runs
+from agentscompare import artifacts, candidate, leases, runs, tasks
 from agentscompare.adapters.process import (
     _read_control_json,
     _write_control_json,
@@ -38,14 +35,6 @@ from agentscompare.events import EventRecorder
 from agentscompare.sandbox import Sandbox, load_sandbox, prepare_run_sandbox, sandbox_env
 from agentscompare.store import connect
 
-_GIT_ENV_VARS = (
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_COMMON_DIR",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-)
 _EVENT_IDLE_TIMEOUT = 10.0
 
 
@@ -146,152 +135,6 @@ def load_prepared(sandbox_path_or_control_dir: Path) -> PreparedRun:
         ) from exc
 
 
-def _prepare_git_metadata(prepared: PreparedRun, directory: Path) -> Path:
-    source = prepared.sandbox.repo_dir / ".git"
-    if not source.is_dir():
-        raise AgentsCompareError(
-            "changed_files_failed", "沙箱仓库缺少独立 .git 目录", {"path": str(source)}
-        )
-    metadata = directory / "git-dir"
-    metadata.mkdir(mode=0o700)
-    try:
-        (metadata / "HEAD").write_text(
-            f"{prepared.sandbox.base_commit}\n", encoding="ascii"
-        )
-        if (source / "packed-refs").is_file():
-            (metadata / "packed-refs").write_bytes((source / "packed-refs").read_bytes())
-        (metadata / "objects").symlink_to(source / "objects", target_is_directory=True)
-        (metadata / "refs").symlink_to(source / "refs", target_is_directory=True)
-        (metadata / "config").write_text(
-            "[core]\n"
-            "\trepositoryformatversion = 0\n"
-            "\tfilemode = true\n"
-            "\tbare = false\n"
-            "\tfsmonitor = false\n"
-            "\thooksPath = /dev/null\n"
-            "\texcludesFile = /dev/null\n"
-            "\tattributesFile = /dev/null\n",
-            encoding="utf-8",
-        )
-    except OSError as exc:
-        raise AgentsCompareError(
-            "changed_files_failed",
-            f"无法建立隔离的 Git 元数据：{exc}",
-            {"run_id": prepared.run_spec.run_id, "error": str(exc)},
-        ) from exc
-    return metadata
-
-
-def _git_changed_files(prepared: PreparedRun) -> dict[str, Any]:
-    env = dict(prepared.env)
-    for name in tuple(env):
-        if name in _GIT_ENV_VARS or name == "GIT_CONFIG_PARAMETERS" or name.startswith(
-            "GIT_CONFIG_"
-        ):
-            env.pop(name, None)
-    env.update(
-        {
-            "GIT_OPTIONAL_LOCKS": "0",
-            "GIT_CONFIG_GLOBAL": os.devnull,
-            "GIT_CONFIG_SYSTEM": os.devnull,
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_CONFIG_COUNT": "0",
-            "GIT_ATTR_NOSYSTEM": "1",
-        }
-    )
-    with tempfile.TemporaryDirectory(prefix="agentscompare-status-") as temporary:
-        metadata = _prepare_git_metadata(prepared, Path(temporary))
-        try:
-            agent_head = subprocess.run(
-                [
-                    "git",
-                    f"--git-dir={prepared.sandbox.repo_dir / '.git'}",
-                    "rev-parse",
-                    "--verify",
-                    "HEAD",
-                ],
-                capture_output=True,
-                check=False,
-                env=env,
-            )
-            if agent_head.returncode != 0:
-                raise AgentsCompareError(
-                    "changed_files_failed",
-                    "无法读取沙箱当前提交",
-                    {
-                        "run_id": prepared.run_spec.run_id,
-                        "stderr": agent_head.stderr.decode(errors="replace")[-4000:],
-                    },
-                )
-            read_tree = subprocess.run(
-                ["git", f"--git-dir={metadata}", "read-tree", agent_head.stdout.strip()],
-                capture_output=True,
-                check=False,
-                env=env,
-            )
-            if read_tree.returncode != 0:
-                raise AgentsCompareError(
-                    "changed_files_failed",
-                    "无法为沙箱建立独立的 Git 索引",
-                    {
-                        "run_id": prepared.run_spec.run_id,
-                        "stderr": read_tree.stderr.decode(errors="replace")[-4000:],
-                    },
-                )
-            result = subprocess.run(
-                [
-                    "git",
-                    f"--git-dir={metadata}",
-                    f"--work-tree={prepared.sandbox.repo_dir}",
-                    "-c",
-                    "core.fsmonitor=false",
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                    "-c",
-                    "core.excludesFile=/dev/null",
-                    "-c",
-                    "core.attributesFile=/dev/null",
-                    "status",
-                    "--porcelain=v1",
-                    "-z",
-                    "--untracked-files=all",
-                    "--ignore-submodules=dirty",
-                ],
-                capture_output=True,
-                check=False,
-                env=env,
-            )
-        except FileNotFoundError as exc:
-            raise AgentsCompareError("git_not_found", "找不到 git，无法回收变更文件清单") from exc
-    if result.returncode != 0:
-        raise AgentsCompareError(
-            "changed_files_failed",
-            "无法生成沙箱变更文件清单",
-            {
-                "run_id": prepared.run_spec.run_id,
-                "stderr": result.stderr.decode(errors="replace")[-4000:],
-            },
-        )
-
-    entries = result.stdout.split(b"\0")
-    files = []
-    index = 0
-    while index < len(entries):
-        entry = entries[index]
-        index += 1
-        if not entry:
-            continue
-        if len(entry) < 4:
-            raise AgentsCompareError(
-                "changed_files_failed", "git status 返回了无法识别的 porcelain 记录"
-            )
-        status = os.fsdecode(entry[:2]).strip()
-        files.append({"path": os.fsdecode(entry[3:]), "status": status})
-        if status.startswith(("R", "C")):
-            index += 1
-    return {"base_commit": prepared.sandbox.base_commit, "files": files}
-
-
 def _store_artifact(
     conn: sqlite3.Connection,
     run_id: str,
@@ -350,25 +193,42 @@ def collect_run(
     *,
     runtime_dir: Path | None = None,
 ) -> CandidateResult:
-    """回收控制日志和工作区清单；重复调用不会重复登记相同产物。"""
+    """回收控制日志和候选快照；重复调用不会重复登记相同产物。"""
     _collect_control_artifacts(conn, run_id, prepared.control_dir, runtime_dir=runtime_dir)
     changed_error: Exception | None = None
     try:
-        changed = json.dumps(_git_changed_files(prepared), ensure_ascii=True, indent=2) + "\n"
+        task = tasks.get_task(conn, prepared.run_spec.task_id, prepared.run_spec.task_version)
+        snapshot = candidate.collect_candidate(
+            prepared.sandbox,
+            requirement_id=task.requirement_id,
+            task_id=prepared.run_spec.task_id,
+            run_id=prepared.run_spec.run_id,
+        )
+        patch = _store_artifact(
+            conn, run_id, "patch.diff", snapshot.patch, "patch", runtime_dir
+        )
+        manifest = snapshot.manifest(
+            patch_sha256=patch.sha256, patch_size=patch.size_bytes
+        )
+        changed = (
+            json.dumps(manifest, ensure_ascii=True, indent=2, sort_keys=False) + "\n"
+        )
         _store_artifact(
             conn,
             run_id,
             "changed-files.json",
             changed.encode("utf-8"),
-            "result",
+            "candidate_commit",
             runtime_dir,
         )
+        if snapshot.branch is not None:
+            runs.update_run_runtime(conn, run_id, branch_name=snapshot.branch)
     except Exception as exc:
         changed_error = exc
-    candidate = adapter.collect(prepared)
+    candidate_result = adapter.collect(prepared)
     if changed_error is not None:
         raise changed_error
-    return candidate
+    return replace(candidate_result, patch_ref=f"runs/{run_id}/patch.diff")
 
 
 def _collect_with_fallback(
