@@ -238,6 +238,10 @@ def _prepare_git_metadata(
             "\tattributesFile = /dev/null\n",
             encoding="utf-8",
         )
+        (metadata / "info").mkdir()
+        (metadata / "info" / "attributes").write_text(
+            "* -text -eol -ident -working-tree-encoding\n", encoding="utf-8"
+        )
     except OSError as exc:
         raise AgentsCompareError(
             "changed_files_failed",
@@ -695,6 +699,22 @@ def _add_worktree_to_index(
                 "160000",
                 head,
                 root,
+            )
+            continue
+        try:
+            with os.scandir(sandbox.repo_dir / root) as entries:
+                nonempty = next(entries, None) is not None
+        except OSError as exc:
+            raise AgentsCompareError(
+                "changed_files_failed",
+                f"无法检查未初始化的子模块 {root}：{exc}",
+                {"run_id": run_id, "submodule": root, "stderr": str(exc)[-4000:]},
+            ) from exc
+        if nonempty:
+            raise AgentsCompareError(
+                "changed_files_failed",
+                f"未初始化的子模块 {root} 含有文件，无法回收为 Git 子模块条目",
+                {"run_id": run_id, "submodule": root, "stderr": root},
             )
     for path in index_entries:
         if any(_path_within(path, root) for root in nested_roots):

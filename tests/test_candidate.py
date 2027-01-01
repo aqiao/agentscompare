@@ -186,6 +186,20 @@ def test_patch_reproduces_all_worktree_changes_on_new_baseline_clone(
     assert git(sandbox.repo_dir, "rev-parse", f"refs/heads/{snapshot.branch}") == snapshot.commit
 
 
+@pytest.mark.plan("A-14-AC1")
+def test_patch_preserves_crlf_with_worktree_text_attributes(sandbox, source_repo, tmp_path):
+    content = b"first\r\nsecond\r\n"
+    (sandbox.repo_dir / ".gitattributes").write_text("* text=auto\n", encoding="utf-8")
+    (sandbox.repo_dir / "crlf.txt").write_bytes(content)
+
+    snapshot = collect(sandbox)
+    clone = apply_patch(source_repo, snapshot.patch, tmp_path)
+
+    assert (clone / "crlf.txt").read_bytes() == content
+    assert worktree_state(clone) == worktree_state(sandbox.repo_dir)
+    assert git(clone, "write-tree") == snapshot.tree
+
+
 @pytest.mark.plan("A-14-AC2")
 def test_agent_commits_and_uncommitted_changes_are_rebased_onto_base(
     sandbox, source_repo, tmp_path
@@ -354,6 +368,29 @@ def test_unchanged_baseline_submodule_does_not_create_candidate(source_repo, tmp
     assert snapshot.commit is None
     assert snapshot.files == ()
     assert snapshot.patch == b""
+
+
+@pytest.mark.plan("A-14-AC1")
+def test_uninitialized_baseline_submodule_with_agent_files_fails_collection(
+    source_repo, tmp_path
+):
+    base = add_baseline_submodule(source_repo, tmp_path)
+    sandbox = create_sandbox(source_repo, base, root=tmp_path / "sandboxes")
+    (sandbox.repo_dir / "vendor" / "lib" / "new.py").write_text(
+        "agent change\n", encoding="utf-8"
+    )
+    index_before = (sandbox.repo_dir / ".git" / "index").read_bytes()
+
+    with pytest.raises(AgentsCompareError) as error:
+        collect(sandbox)
+
+    assert error.value.code == "changed_files_failed"
+    assert error.value.details["run_id"] == "RUN-1"
+    assert error.value.details["submodule"] == "vendor/lib"
+    assert (sandbox.repo_dir / ".git" / "index").read_bytes() == index_before
+    assert (sandbox.repo_dir / "vendor" / "lib" / "new.py").read_text(
+        encoding="utf-8"
+    ) == "agent change\n"
 
 
 def test_baseline_submodule_is_absent_from_unrelated_file_patch(source_repo, tmp_path):
