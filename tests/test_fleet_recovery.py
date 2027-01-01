@@ -140,3 +140,21 @@ def test_store_budget_and_incident_tables(tmp_path):
     store.record_incident(7, "t1", "infra", "retry_stage", "sig", "HTTP 503")
     with store.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM incidents").fetchone()[0] == 1
+
+
+def test_no_changes_classification_and_rule_gives_explicit_feedback():
+    category = recovery.classify_error("命令失败（1）：ssh\nerror: backend Agent 没有产生新提交")
+    assert category == recovery.CATEGORY_NO_CHANGES
+    decision = recovery.default_recovery_chain().decide("backend Agent 没有产生新提交", category, 1)
+    assert decision.action == "agent_feedback"
+    assert "无人值守" in decision.feedback
+    assert "kimi-probe" in decision.feedback or "写入" in decision.feedback
+
+
+def test_no_progress_stall_state_transitions():
+    a = recovery.attempt_progress_signature("tree1", "outcome A")
+    assert recovery.next_stall_state(None, 0, a) == (0, False)
+    assert recovery.next_stall_state(a, 0, a) == (1, True)
+    b = recovery.attempt_progress_signature("tree2", "outcome A")
+    assert b != a
+    assert recovery.next_stall_state(a, 0, b) == (0, False)

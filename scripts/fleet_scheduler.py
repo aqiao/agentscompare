@@ -183,8 +183,21 @@ def extract_json(text: str, required_key: str) -> dict[str, Any]:
     candidates = re.findall(r"```(?:json)?\s*(.*?)```", text, re.DOTALL)
     candidates.append(text.strip())
     for candidate in reversed(candidates):
+        for strict in (True, False):
+            try:
+                value = json.loads(candidate.strip(), strict=strict)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(value, dict) and required_key in value:
+                return value
+
+    # Fallback: scan for embedded JSON objects (models often append extra code blocks).
+    decoder = json.JSONDecoder(strict=False)
+    for index, match in enumerate(re.finditer(r"\{", text)):
+        if index > 2000:
+            break
         try:
-            value = json.loads(candidate.strip())
+            value, _ = decoder.raw_decode(text[match.start() :])
         except json.JSONDecodeError:
             continue
         if isinstance(value, dict) and required_key in value:
@@ -495,6 +508,13 @@ class Store:
                 );
                 """
             )
+            task_cols = {row[1] for row in db.execute("PRAGMA table_info(tasks)").fetchall()}
+            if "last_progress_sig" not in task_cols:
+                db.execute("ALTER TABLE tasks ADD COLUMN last_progress_sig TEXT")
+            if "progress_stalls" not in task_cols:
+                db.execute(
+                    "ALTER TABLE tasks ADD COLUMN progress_stalls INTEGER NOT NULL DEFAULT 0"
+                )
 
     def connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path, timeout=30)
@@ -554,6 +574,8 @@ class Store:
             "title",
             "body",
             "role",
+            "last_progress_sig",
+            "progress_stalls",
             "spec_json",
             "depends_json",
         }
@@ -843,6 +865,10 @@ def implement_prompt(request: dict[str, Any]) -> str:
 - 你可以本地提交，也可以留下未提交修改；在当前分支已有提交基础上追加新提交。
 - 不要执行 git reset、git rebase 或 --amend 改写已有提交历史。
 - 分支名、PR 标题、PR 正文由平台统一管理，不要修改它们；专注代码与测试。
+- 平台以无人值守模式自动运行，用户已授权常规写文件、测试执行、验证性探查与少量模型额度消耗。
+- 遇到“执行前需要确认”按已授权直接执行（嵌套探查 CLI 调用控制在 10 次以内）。
+- 严禁以“等待确认”为由零提交结束任务。
+- 即便遇到无法解除的外部凭证等硬阻塞，也必须把原因写入交付说明文件并提交，不得空手退出。
 - 完成后说明实现和实际执行的测试。
 """
     if request.get("test_command"):
@@ -934,19 +960,25 @@ def run_implement(request: dict[str, Any]) -> dict[str, Any]:
             commit_message += f"\nAcceptance: {', '.join(request['acceptance'])}"
         run_checked(["git", "commit", "-m", commit_message], cwd=repo_dir)
     head = run_checked(["git", "rev-parse", "HEAD"], cwd=repo_dir).stdout.strip()
+    tree_hash = run_checked(["git", "rev-parse", "HEAD^{tree}"], cwd=repo_dir).stdout.strip()
     if head == start_head and not (remote_exists and request.get("allow_existing_head")):
-        raise FleetError(f"{role} Agent 没有产生新提交")
+        raise FleetError(f"{role} Agent 没有产生新提交 [TREE_HASH:{tree_hash}]")
     gate_timeout = int(request["agent_timeout_seconds"])
-    if (repo_dir / "pyproject.toml").exists():
-        run_gate_command("uv run ruff check .", repo_dir, workspace / "ruff.log", gate_timeout)
-    test_command = request.get("test_command")
-    if test_command or (repo_dir / "pyproject.toml").exists():
-        run_gate_command(
-            test_command or "uv run pytest -q",
-            repo_dir,
-            workspace / "tests.log",
-            gate_timeout,
-        )
+    try:
+        if (repo_dir / "pyproject.toml").exists():
+            run_gate_command("uv run ruff check .", repo_dir, workspace / "ruff.log", gate_timeout)
+        test_command = request.get("test_command")
+        if test_command or (repo_dir / "pyproject.toml").exists():
+            run_gate_command(
+                test_command or "uv run pytest -q",
+                repo_dir,
+                workspace / "tests.log",
+                gate_timeout,
+            )
+    except FleetError as gate_error:
+        if "LOCAL_GATE_FAILED" in str(gate_error):
+            raise FleetError(f"{gate_error}\n[TREE_HASH:{tree_hash}]") from gate_error
+        raise
     push_cmd = ["git", "push", "--force-with-lease", "--set-upstream", "origin", branch]
     push = subprocess.run(
         push_cmd,
@@ -968,6 +1000,7 @@ def run_implement(request: dict[str, Any]) -> dict[str, Any]:
         "workspace": str(workspace),
         "role": role,
         "usage": usage,
+        "tree_hash": tree_hash,
     }
 
 
@@ -1517,6 +1550,7 @@ def run_task(
 
         done = run_program_stage("implement", implement_once, on_incident)
         head_commit = done["head_commit"]
+        tree_hash = done.get("tree_hash") or head_commit
         current_pr = run_program_stage(
             "ensure_pr", lambda head=head_commit: ensure_pr(head), on_incident
         )
@@ -1539,12 +1573,12 @@ def run_task(
                 run_program_stage(
                     "merge", lambda: merge_and_report(current_pr, head_commit), on_incident
                 )
-                return "merged", None
+                return "merged", None, tree_hash
             next_feedback = (
                 "必需 CI 失败，请修复导致失败的代码或测试：\n"
                 + json.dumps(ci_failure, ensure_ascii=False)[:2500]
             )
-            return "retry", next_feedback
+            return "retry", next_feedback, tree_hash
 
         review_feedback = {
             key: value
@@ -1555,17 +1589,50 @@ def run_task(
             "审查提出代码修改意见（无需修改分支名、PR 标题正文或 commit 历史格式）：\n"
             + json.dumps(review_feedback, ensure_ascii=False, indent=2)[:3000]
         )
-        return "retry", next_feedback
+        return "retry", next_feedback, tree_hash
 
     def review_filter(parsed, current_config, current_pr):
         return fleet_recovery.filter_review(parsed, pr_changed_files(current_config, current_pr))
 
     feedback = task_row.get("feedback")
     pr_url = initial_pr
+    progress_sig = task_row.get("last_progress_sig")
+    progress_stalls = int(task_row.get("progress_stalls") or 0)
+
+    def track_progress(tree_hash: str | None, outcome_text: str) -> bool:
+        nonlocal progress_sig, progress_stalls
+        new_sig = fleet_recovery.attempt_progress_signature(tree_hash, outcome_text)
+        progress_stalls, should_stop = fleet_recovery.next_stall_state(
+            progress_sig, progress_stalls, new_sig, max_stalls=1
+        )
+        progress_sig = new_sig
+        store.update_task(
+            issue_number,
+            task_id,
+            last_progress_sig=progress_sig,
+            progress_stalls=progress_stalls,
+        )
+        if should_stop:
+            store.record_incident(
+                issue_number,
+                task_id,
+                "no_progress",
+                "halt_no_progress",
+                new_sig,
+                f"tree_hash={tree_hash} stalls={progress_stalls}",
+            )
+            store.event(
+                "task.no_progress",
+                {"stalls": progress_stalls, "tree_hash": tree_hash},
+                issue_number,
+                task_id,
+            )
+        return should_stop
+
     for round_number in range(last_round + 1, max_rounds + 1):
         store.event("task.round_start", {"round": round_number}, issue_number, task_id)
         try:
-            outcome, next_feedback = execute_round(round_number, feedback, pr_url)
+            outcome, next_feedback, result_tree = execute_round(round_number, feedback, pr_url)
         except fleet_recovery.BudgetExceededError as error:
             error_message = f"BUDGET_EXCEEDED: {error}"[:1500]
             store.update_task(issue_number, task_id, status="failed", error=error_message)
@@ -1578,6 +1645,14 @@ def run_task(
                 raise fleet_recovery.BudgetExceededError(error_message) from failure
             if failure.decision.action == "agent_feedback":
                 feedback = failure.decision.feedback[:3000]
+                tree_match = re.search(r"\[TREE_HASH:([0-9a-f]{7,64})\]", str(failure))
+                stall_tree = tree_match.group(1) if tree_match else None
+                if track_progress(stall_tree, feedback):
+                    np_msg = (
+                        "NO_PROGRESS: 连续两次尝试代码树与失败反馈完全一致，触发无进展停机防止空转"
+                    )
+                    store.update_task(issue_number, task_id, status="failed", error=np_msg)
+                    raise FleetError(np_msg) from failure
                 store.update_task(issue_number, task_id, status="pending", feedback=feedback)
                 continue
             error_message = str(failure)[:1500]
@@ -1586,6 +1661,10 @@ def run_task(
             raise FleetError(f"任务 {task_id} 经程序恢复后仍失败：{error_message}") from failure
         if outcome == "merged":
             return
+        if track_progress(result_tree, next_feedback or ""):
+            np_msg = "NO_PROGRESS: 连续两次尝试代码树与后续反馈完全相同，触发无进展停机防止空转"
+            store.update_task(issue_number, task_id, status="failed", error=np_msg)
+            raise FleetError(np_msg)
         feedback = next_feedback
         store.update_task(issue_number, task_id, status="pending", feedback=feedback)
 
@@ -1879,9 +1958,7 @@ def deploy(config: dict[str, Any], config_path: str | None, roles: list[str] | N
         {
             "release_id": release_id,
             "keep": RELEASE_KEEP,
-            "files": {
-                name: base64.b64encode(content).decode() for name, content in files.items()
-            },
+            "files": {name: base64.b64encode(content).decode() for name, content in files.items()},
             "legacy_names": list(files),
         }
     ).encode()

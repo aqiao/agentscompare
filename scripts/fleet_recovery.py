@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass
@@ -13,6 +14,7 @@ CATEGORY_GIT_DIVERGED = "git_diverged"
 CATEGORY_INFRA = "infra"
 CATEGORY_AUTH_BUDGET = "auth_budget"
 CATEGORY_CODE_GATE = "code_gate"
+CATEGORY_NO_CHANGES = "no_changes"
 CATEGORY_UNKNOWN = "unknown"
 
 META_LOCATIONS = {
@@ -78,6 +80,26 @@ class CodeGateRule(RepairRule):
                 "请针对以下失败输出做最小修复（不要改动无关文件）：\n" + cleaned
             ),
             reason="本地测试或 lint 失败，直接反馈给开发模型，跳过本轮审查",
+        )
+
+
+class NoChangesRule(RepairRule):
+    name = "no_changes_deliverable_missing"
+
+    def matches(self, error: str, category: str, attempt: int) -> bool:
+        return category == CATEGORY_NO_CHANGES
+
+    def decide(self, error: str, category: str, attempt: int) -> RecoveryDecision:
+        return RecoveryDecision(
+            "agent_feedback",
+            feedback=(
+                "上一轮你没有产生任何文件变更或提交。平台以无人值守模式运行，用户已明确授权"
+                "常规探查、写文件和少量模型额度消耗；禁止以“等待维护者确认”为由空手结束。"
+                "请将要求的结果（如调研报告 control/research/kimi-probe.md、脱敏样本文件）实际写入"
+                "仓库工作区文件（探查类嵌套 CLI 调用控制在 10 次以内），"
+                "并在完成后确认工作区有改动可提交。"
+            ),
+            reason="Agent 零提交退出，明确告知写文件义务与已授权额度后继续下一轮（受最大轮次限制）",
         )
 
 
@@ -161,6 +183,7 @@ def default_recovery_chain() -> RecoveryChain:
         [
             FatalAuthOrBudgetRule(),
             CodeGateRule(),
+            NoChangesRule(),
             WorkspaceRepairRule(),
             GitDivergedRule(),
             TransientInfraRule(),
@@ -176,6 +199,8 @@ def classify_error(message: str) -> str:
         return CATEGORY_AUTH_BUDGET
     if "LOCAL_GATE_FAILED" in text:
         return CATEGORY_CODE_GATE
+    if "没有产生新提交" in text:
+        return CATEGORY_NO_CHANGES
     if any(
         token in lower
         for token in (
@@ -347,3 +372,19 @@ def parse_kimi_usage(jsonl_text: str) -> dict[str, float | int]:
 def signature_of(message: str) -> str:
     compact = re.sub(r"\s+", " ", (message or "").strip())[:160]
     return compact.lower()
+
+
+def attempt_progress_signature(tree_hash: str | None, outcome_text: str) -> str:
+    normalized = re.sub(r"\s+", " ", (outcome_text or "").strip().lower())[:1500]
+    raw = f"{tree_hash or 'no-tree'}|{normalized}"
+    return hashlib.sha256(raw.encode()).hexdigest()[:24]
+
+
+def next_stall_state(
+    prev_sig: str | None,
+    prev_stalls: int,
+    new_sig: str,
+    max_stalls: int = 1,
+) -> tuple[int, bool]:
+    stalls = prev_stalls + 1 if prev_sig and new_sig == prev_sig else 0
+    return stalls, stalls >= max_stalls
