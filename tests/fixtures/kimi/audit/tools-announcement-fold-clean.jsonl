@@ -1,0 +1,3 @@
+{"type":"context.append_message","agentId":"main","message":{"role":"user","origin":{"kind":"injection","variant":"tool_change"},"content":[{"type":"text","text":"<tools_added>\n- Read\n- Write\n</tools_added>"}]}}
+{"type":"context.append_message","agentId":"main","message":{"role":"user","origin":{"kind":"injection","variant":"tool_change"},"content":[{"type":"text","text":"<tools_removed>\n- Read\n</tools_removed>\n<tools_added>\nRead\n</tools_added>"}]}}
+{"type":"context.append_message","agentId":"main","message":{"role":"user","origin":{"kind":"injection","variant":"tool_change"},"content":[{"type":"text","text":"<tools_removed>\n- Read\n- Write\n</tools_removed>"}]}}

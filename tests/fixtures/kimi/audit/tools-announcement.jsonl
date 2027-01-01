@@ -1,0 +1,2 @@
+{"type":"context.append_message","agentId":"main","message":{"role":"user","origin":{"kind":"injection","variant":"tool_change"},"content":[{"type":"text","text":"<system-reminder>\n<tools_added>\nmcp__a12_control__ping\nRead\n</tools_added>\n</system-reminder>"}]}}
+{"type":"context.append_message","agentId":"main","message":{"role":"user","origin":{"kind":"injection","variant":"tool_change"},"content":[{"type":"text","text":"<system-reminder>\n<tools_removed>\nmcp__a12_control__ping\n</tools_removed>\n</system-reminder>"}]}}

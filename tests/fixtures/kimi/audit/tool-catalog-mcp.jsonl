@@ -1,0 +1,1 @@
+{"type":"tool_select.initialized","agentId":"main","tools":[{"name":"Bash","source":"builtin","origin":"initial"},{"name":"mcp__a12_control__ping","source":"mcp","origin":"deferred"}]}
