@@ -22,6 +22,7 @@ _LIFECYCLE_STAGES = frozenset(
 _ISOLATION_LEVELS = frozenset({"L0", "L1", "L2", "L3"})
 _DELIVERY_VALUES = frozenset({"not_sent", "confirmed", "unknown"})
 _NATIVE_STATUS_VALUES = frozenset({"completed", "failed", "interrupted", "unknown"})
+AGENT_SELECTED_MODEL_VALUES = frozenset({"auto", "default", "automatic"})
 _LOCK_FILENAMES = frozenset(
     {
         "uv.lock",
@@ -152,6 +153,21 @@ def get_run(conn: sqlite3.Connection, run_id: str) -> RunRecord:
 
 
 def _validate_config(conn: sqlite3.Connection, config: RunConfig) -> None:
+    if config.comparison_group_id is not None:
+        requested_model = config.requested_model
+        normalized_model = (
+            requested_model.strip().lower() if isinstance(requested_model, str) else ""
+        )
+        model_suffix = normalized_model.rsplit("/", 1)[-1].strip()
+        if not normalized_model or model_suffix in AGENT_SELECTED_MODEL_VALUES:
+            raise AgentsCompareError(
+                "run_model_not_pinned",
+                "横向比较必须固定模型，requested_model 不能为空白或由 Agent 自选",
+                {
+                    "requested_model": requested_model,
+                    "comparison_group_id": config.comparison_group_id,
+                },
+            )
     if config.lifecycle_stage not in _LIFECYCLE_STAGES:
         raise AgentsCompareError(
             "run_invalid_config", f"非法 Run 生命周期阶段：{config.lifecycle_stage}"
