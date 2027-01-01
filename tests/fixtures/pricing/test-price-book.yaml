@@ -1,0 +1,19 @@
+# 仅用于自动化测试的虚构价目表，不代表任何供应商的实际价格。
+version: test-2026.01
+effective_from: 2026-01-01
+currency: USD
+source: "Test fixture only; not a public price source."
+fx_rates:
+  USD: "1"
+  EUR: "0.9"
+items:
+  - provider: kimi
+    model: kimi-for-testing
+    charge_type: usage
+    unit: token
+    per: 1000000
+    prices:
+      input: "1.000000"
+      output: "2.5000"
+      cache_read: "0.1000"
+      cache_creation: "1.2500"
