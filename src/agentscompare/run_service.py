@@ -23,6 +23,7 @@ from agentscompare import (
     run_state,
     runs,
     sandbox,
+    store,
     tasks,
 )
 from agentscompare.adapters import (
@@ -302,15 +303,7 @@ def adapter_for_run(conn: sqlite3.Connection, run: runs.RunRecord) -> AgentAdapt
 def _start_result(conn: sqlite3.Connection, run_id: str) -> dict[str, Any]:
     run = runs.get_run(conn, run_id)
     finalized = _load_finalize(run_id)
-    usage_sources = [
-        row["source"]
-        for row in conn.execute(
-            "SELECT DISTINCT source FROM usage WHERE run_id = ? ORDER BY source", (run_id,)
-        )
-    ]
-    usage_source = usage_sources[0] if len(usage_sources) == 1 else "unavailable"
-    if len(usage_sources) > 1:
-        usage_source = "reported" if "reported" in usage_sources else "unavailable"
+    usage_source = _stored_usage_result(conn, run)["usage_source"]
     return {
         "run_id": run.id,
         "task_id": run.task_id,
@@ -496,6 +489,14 @@ def _cancel_result(
     }
 
 
+def _raise_run_control_lost(run_id: str, lease: leases.LeaseRecord) -> None:
+    raise AgentsCompareError(
+        "run_control_lost",
+        f"Run 控制进程已退出，无法取消：{run_id}",
+        {"run_id": run_id, "owner_id": lease.owner_id},
+    )
+
+
 def request_run_cancel(
     conn: sqlite3.Connection, run_id: str, reason: str = "user_cancel"
 ) -> dict[str, Any]:
@@ -507,19 +508,28 @@ def request_run_cancel(
             {"run_id": run_id, "status": run.status},
         )
     lease = leases.get_lease(conn, run_id)
+    if lease is not None and lease.released_at is not None:
+        _raise_run_control_lost(run_id, lease)
     if run.status == "created" and lease is None:
         requested_at = _now()
-        runs.transition_run(conn, run_id, "cancelled", exit_reason="cancel_requested")
-        finalize_run(conn, run_id)
-        return _cancel_result(conn, run_id, reason, requested_at)
+        with store.transaction(conn):
+            cursor = conn.execute(
+                """
+                UPDATE run
+                SET status = 'cancelled', exit_reason = 'cancel_requested', ended_at = ?
+                WHERE id = ? AND status = 'created'
+                  AND NOT EXISTS (SELECT 1 FROM run_lease WHERE run_id = ?)
+                """,
+                (requested_at, run_id, run_id),
+            )
+            directly_cancelled = cursor.rowcount == 1
+        if directly_cancelled:
+            finalize_run(conn, run_id)
+            return _cancel_result(conn, run_id, reason, requested_at)
 
     lease = leases.request_cancel(conn, run_id, reason)
-    if leases.is_lease_stale(lease):
-        raise AgentsCompareError(
-            "run_control_lost",
-            f"Run 控制进程已退出，无法取消：{run_id}",
-            {"run_id": run_id, "owner_id": lease.owner_id},
-        )
+    if lease.released_at is not None or leases.is_lease_stale(lease):
+        _raise_run_control_lost(run_id, lease)
     assert lease.cancel_requested_at is not None
     return _cancel_result(conn, run_id, reason, lease.cancel_requested_at)
 
@@ -665,19 +675,24 @@ def collect(
     recollected = False
     candidate_result = None
     if sandbox_exists:
-        adapter = adapter_for_run(conn, run)
-        prepared = run_control.load_prepared(Path(run.sandbox_path))
-        candidate_result = run_control.collect_run(conn, run_id, adapter, prepared)
-        usage = metering.collect_run_usage(
-            conn,
-            run_id,
-            adapter=adapter,
-            prepared=prepared,
-            price_book_path=price_book,
-        ).to_dict()
-        recollected = True
-        run = runs.get_run(conn, run_id)
-    else:
+        try:
+            prepared = run_control.load_prepared(Path(run.sandbox_path))
+        except AgentsCompareError as exc:
+            if exc.code != "prepared_run_not_found":
+                raise
+        else:
+            adapter = adapter_for_run(conn, run)
+            candidate_result = run_control.collect_run(conn, run_id, adapter, prepared)
+            usage = metering.collect_run_usage(
+                conn,
+                run_id,
+                adapter=adapter,
+                prepared=prepared,
+                price_book_path=price_book,
+            ).to_dict()
+            recollected = True
+            run = runs.get_run(conn, run_id)
+    if not recollected:
         usage = _stored_usage_result(conn, run)
 
     patch_ref = None

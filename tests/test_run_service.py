@@ -2,6 +2,7 @@ import hashlib
 import json
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -9,7 +10,9 @@ from types import SimpleNamespace
 
 import pytest
 
+import agentscompare.run_service as run_service_module
 from agentscompare import leases
+from agentscompare.adapters.fake import FakeAdapter
 from agentscompare.errors import AgentsCompareError
 from agentscompare.run_service import (
     StartOptions,
@@ -123,6 +126,7 @@ def artifact_paths(context, run_id):
     }
 
 
+@pytest.mark.plan("A-17-AC1")
 def test_fake_run_produces_complete_traceable_evidence(context):
     scenario = {
         "session_id": "fake-session-1",
@@ -191,6 +195,17 @@ def test_fake_run_produces_complete_traceable_evidence(context):
     assert finalized["usage_error"] is None
 
 
+def test_default_fake_usage_source_matches_start_and_collect(context):
+    run = start(context)
+
+    result = execute_and_finalize(context.conn, run.id)
+    collected = collect(context.conn, run.id)
+
+    assert result["usage_source"] == "reported"
+    assert collected["recollected"] is True
+    assert collected["usage"]["usage_source"] == result["usage_source"]
+
+
 def test_custom_usage_and_price_book_create_cost_records(context):
     price_book = context.workspace / "control" / "fake-prices.yaml"
     price_book.write_text(
@@ -239,6 +254,35 @@ items:
     assert result["trace"]["cost_records"] == [dict(row) for row in costs]
 
 
+def test_collect_returns_records_when_preparation_failed(context, monkeypatch):
+    class PrepareFailureAdapter(FakeAdapter):
+        def prepare(self, run_spec, sandbox, policy, profile):
+            raise RuntimeError("prepare failed")
+
+    monkeypatch.setattr(
+        run_service_module,
+        "adapter_for_run",
+        lambda conn, run: PrepareFailureAdapter("success"),
+    )
+    run = start(context)
+    with pytest.raises(RuntimeError, match="prepare failed"):
+        execute_and_finalize(context.conn, run.id)
+
+    stored = get_run(context.conn, run.id)
+    assert stored.status == "failed"
+    assert Path(stored.sandbox_path).exists()
+    collected = collect(context.conn, run.id)
+
+    assert collected["status"] == "failed"
+    assert collected["recollected"] is False
+    assert collected["candidate"]["delivery"] == "not_sent"
+    assert collected["candidate"]["native_status"] == "failed"
+    assert collected["usage"]["usage_source"] == "unavailable"
+    assert collected["trace"]["run"]["status"] == "failed"
+    assert Path(stored.sandbox_path).exists()
+
+
+@pytest.mark.plan("A-17-AC3")
 def test_cross_connection_cancel_removes_sandbox_and_preserves_artifacts(context):
     scenario = {
         "steps": [
@@ -301,6 +345,70 @@ def test_cross_connection_cancel_removes_sandbox_and_preserves_artifacts(context
     assert collected["candidate"]["patch_ref"] == f"runs/{run.id}/patch.diff"
     assert collected["usage"]["usage_source"] == "reported"
     assert collected["trace"]["sandbox"]["removed"] is True
+
+
+def test_cancel_rechecks_worker_lease_before_direct_cancellation(context, monkeypatch):
+    run = start(
+        context,
+        fake_scenario={"steps": [{"op": "hang"}]},
+        timeout_seconds=30.0,
+    )
+    cancel_checked = threading.Event()
+    allow_cancel = threading.Event()
+    original_get_lease = leases.get_lease
+    cancel_thread_id = None
+    checked = False
+
+    def gated_get_lease(conn, run_id):
+        nonlocal checked
+        if threading.get_ident() == cancel_thread_id and not checked:
+            checked = True
+            cancel_checked.set()
+            assert allow_cancel.wait(timeout=5)
+        return original_get_lease(conn, run_id)
+
+    def cancel():
+        nonlocal cancel_thread_id
+        cancel_thread_id = threading.get_ident()
+        conn = connect(context.db_path)
+        try:
+            return request_run_cancel(conn, run.id, "race")
+        finally:
+            conn.close()
+
+    def worker():
+        conn = connect(context.db_path)
+        try:
+            return execute_and_finalize(conn, run.id)
+        finally:
+            conn.close()
+
+    monkeypatch.setattr(leases, "get_lease", gated_get_lease)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            cancel_future = pool.submit(cancel)
+            assert cancel_checked.wait(timeout=5)
+            worker_future = pool.submit(worker)
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                lease = original_get_lease(context.conn, run.id)
+                if get_run(context.conn, run.id).status == "running" and lease is not None:
+                    break
+                time.sleep(0.01)
+            else:
+                allow_cancel.set()
+                pytest.fail("Run 未及时进入 running")
+
+            allow_cancel.set()
+            cancel_future.result(timeout=5)
+            result = worker_future.result(timeout=15)
+    finally:
+        allow_cancel.set()
+
+    stored = get_run(context.conn, run.id)
+    assert result["status"] == stored.status == "cancelled"
+    assert result["sandbox_removed"] is True
+    assert not Path(stored.sandbox_path).exists()
 
 
 def test_created_run_cancels_directly_and_terminal_run_rejects_cancel(context):
@@ -385,3 +493,15 @@ def test_stale_lease_cancel_reports_control_lost(context):
         request_run_cancel(context.conn, run.id)
 
     assert caught.value.code == "run_control_lost"
+
+
+def test_released_lease_cancel_reports_control_lost(context):
+    run = start(context)
+    leases.acquire_lease(context.conn, run.id, owner_id="released-owner")
+    leases.release_lease(context.conn, run.id, owner_id="released-owner")
+
+    with pytest.raises(AgentsCompareError) as caught:
+        request_run_cancel(context.conn, run.id)
+
+    assert caught.value.code == "run_control_lost"
+    assert get_run(context.conn, run.id).status == "created"
