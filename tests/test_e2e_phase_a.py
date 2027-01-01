@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -135,8 +136,9 @@ def e2e_context(tmp_path):
     )
 
 
-def wait_for_running(context, run_id: str) -> dict:
+def wait_for_fake_waiting(context, run_id: str) -> dict:
     deadline = time.monotonic() + 15
+    raw_events = context.runtime_dir / "runs" / run_id / "raw-events.jsonl"
     while time.monotonic() < deadline:
         conn = sqlite3.connect(context.db_path)
         conn.row_factory = sqlite3.Row
@@ -155,6 +157,8 @@ def wait_for_running(context, run_id: str) -> dict:
             and run["sandbox_path"]
             and lease is not None
             and lease["agent_pgid"] is not None
+            and raw_events.is_file()
+            and "fake waiting" in raw_events.read_text(encoding="utf-8")
         ):
             return {
                 "status": run["status"],
@@ -164,7 +168,7 @@ def wait_for_running(context, run_id: str) -> dict:
         if run["status"] in {"succeeded", "failed", "timed_out", "cancelled"}:
             pytest.fail(f"Run 未保持运行，当前状态为 {run['status']}")
         time.sleep(0.02)
-    pytest.fail(f"Run {run_id} 未及时进入 running")
+    pytest.fail(f"Run {run_id} 未及时写出 fake waiting 事件")
 
 
 def artifact_rows(context, run_id: str) -> list[sqlite3.Row]:
@@ -177,6 +181,74 @@ def artifact_rows(context, run_id: str) -> list[sqlite3.Row]:
         ).fetchall()
     finally:
         conn.close()
+
+
+def process_exited(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        pass
+    proc = subprocess.run(
+        ["ps", "-o", "stat=", "-p", str(pid)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=5,
+    )
+    state = proc.stdout.strip()
+    return proc.returncode != 0 or not state or state.startswith("Z")
+
+
+def wait_for_finalized_artifacts(context, run_id: str, worker_pid: int) -> list[sqlite3.Row]:
+    deadline = time.monotonic() + 15
+    finalize_path = f"runs/{run_id}/finalize.json"
+    while time.monotonic() < deadline:
+        rows = artifact_rows(context, run_id)
+        if any(row["path"] == finalize_path for row in rows) and process_exited(worker_pid):
+            return rows
+        time.sleep(0.02)
+    pytest.fail(f"Run {run_id} 的 finalize.json 未登记，或 worker {worker_pid} 未退出")
+
+
+def cleanup_detached_run(context, run_id: str, worker_pid: int) -> None:
+    try:
+        run_cli(
+            context.env,
+            "--json",
+            "run",
+            "cancel",
+            run_id,
+            "--reason",
+            "test failure cleanup",
+            "--timeout",
+            "5",
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    conn = sqlite3.connect(context.db_path)
+    try:
+        lease = conn.execute(
+            "SELECT agent_pgid FROM run_lease WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        agent_pgid = None if lease is None else lease[0]
+    except sqlite3.Error:
+        agent_pgid = None
+    finally:
+        conn.close()
+
+    if agent_pgid is not None:
+        try:
+            os.killpg(agent_pgid, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        os.kill(worker_pid, signal.SIGKILL)
+    except OSError:
+        pass
 
 
 @pytest.mark.plan("A-17-AC1")
@@ -299,68 +371,81 @@ def test_detached_cancel_cleans_sandbox_process_group_and_preserves_evidence(e2e
         "--detach",
     )
     run_id = started["run_id"]
+    worker_pid = started["worker_pid"]
     assert started["detached"] is True
-    running = wait_for_running(e2e_context, run_id)
-    sandbox_path = Path(running["sandbox_path"])
-    assert sandbox_path.is_dir()
+    completed = False
+    try:
+        running = wait_for_fake_waiting(e2e_context, run_id)
+        sandbox_path = Path(running["sandbox_path"])
+        assert sandbox_path.is_dir()
+        assert (sandbox_path / "repo" / "partial.txt").read_text(encoding="utf-8") == "partial\n"
 
-    cancelled = command_ok(
-        e2e_context.env,
-        "run",
-        "cancel",
-        run_id,
-        "--reason",
-        "phase A cancellation evidence",
-        "--timeout",
-        "20",
-    )
-    assert cancelled == {
-        "run_id": run_id,
-        "status": "cancelled",
-        "reason": "phase A cancellation evidence",
-        "cancel_requested_at": cancelled["cancel_requested_at"],
-        "waited": True,
-        "finalized": True,
-        "sandbox_removed": True,
-    }
-    assert cancelled["cancel_requested_at"]
-    assert not sandbox_path.exists()
-    assert not e2e_context.sandbox_root.exists() or not any(e2e_context.sandbox_root.iterdir())
-    with pytest.raises(ProcessLookupError):
-        os.killpg(running["agent_pgid"], 0)
+        cancelled = command_ok(
+            e2e_context.env,
+            "run",
+            "cancel",
+            run_id,
+            "--reason",
+            "phase A cancellation evidence",
+            "--timeout",
+            "20",
+        )
+        assert cancelled == {
+            "run_id": run_id,
+            "status": "cancelled",
+            "reason": "phase A cancellation evidence",
+            "cancel_requested_at": cancelled["cancel_requested_at"],
+            "waited": True,
+            "finalized": True,
+            "sandbox_removed": True,
+        }
+        assert cancelled["cancel_requested_at"]
+        assert not sandbox_path.exists()
+        assert not e2e_context.sandbox_root.exists() or not any(
+            e2e_context.sandbox_root.iterdir()
+        )
+        with pytest.raises(ProcessLookupError):
+            os.killpg(running["agent_pgid"], 0)
 
-    run_dir = e2e_context.runtime_dir / "runs" / run_id
-    expected_names = {
-        "changed-files.json",
-        "config.json",
-        "events.jsonl",
-        "exit.json",
-        "finalize.json",
-        "launch.json",
-        "patch.diff",
-        "prepared.json",
-        "process.json",
-        "raw-events.jsonl",
-        "stderr.log",
-        "stdout.log",
-        "usage.jsonl",
-    }
-    rows = artifact_rows(e2e_context, run_id)
-    registered_paths = {row["path"] for row in rows}
-    assert {f"runs/{run_id}/{name}" for name in expected_names} <= registered_paths
-    for row in rows:
-        path = e2e_context.runtime_dir / row["path"]
-        assert path.is_file()
-        content = path.read_bytes()
-        assert hashlib.sha256(content).hexdigest() == row["sha256"]
-        assert len(content) == row["size_bytes"]
+        run_dir = e2e_context.runtime_dir / "runs" / run_id
+        expected_names = {
+            "changed-files.json",
+            "config.json",
+            "events.jsonl",
+            "exit.json",
+            "finalize.json",
+            "launch.json",
+            "patch.diff",
+            "prepared.json",
+            "process.json",
+            "raw-events.jsonl",
+            "stderr.log",
+            "stdout.log",
+            "usage.jsonl",
+        }
+        rows = wait_for_finalized_artifacts(e2e_context, run_id, worker_pid)
+        registered_paths = {row["path"] for row in rows}
+        assert {f"runs/{run_id}/{name}" for name in expected_names} <= registered_paths
+        for row in rows:
+            path = e2e_context.runtime_dir / row["path"]
+            assert path.is_file()
+            content = path.read_bytes()
+            assert hashlib.sha256(content).hexdigest() == row["sha256"]
+            assert len(content) == row["size_bytes"]
 
-    actual_files = {path for path in run_dir.rglob("*") if path.is_file()}
-    registered_files = {e2e_context.runtime_dir / row["path"] for row in rows}
-    worker_log = run_dir / "worker.log"
-    assert worker_log in actual_files
-    assert actual_files - {worker_log} == registered_files
-    finalized = json.loads((run_dir / "finalize.json").read_text(encoding="utf-8"))
-    assert finalized["status"] == "cancelled"
-    assert finalized["sandbox_removed"] is True
-    assert finalized["sandbox_removed_at"]
+        actual_files = {path for path in run_dir.rglob("*") if path.is_file()}
+        registered_files = {e2e_context.runtime_dir / row["path"] for row in rows}
+        worker_log = run_dir / "worker.log"
+        assert worker_log in actual_files
+        assert actual_files - {worker_log} == registered_files
+        patch = (run_dir / "patch.diff").read_text(encoding="utf-8")
+        assert "diff --git a/partial.txt b/partial.txt" in patch
+        assert "+partial" in patch
+        finalized = json.loads((run_dir / "finalize.json").read_text(encoding="utf-8"))
+        assert finalized["status"] == "cancelled"
+        assert finalized["sandbox_removed"] is True
+        assert finalized["sandbox_removed_at"]
+        completed = True
+    finally:
+        if not completed:
+            cleanup_detached_run(e2e_context, run_id, worker_pid)
