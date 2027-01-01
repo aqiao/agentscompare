@@ -107,6 +107,7 @@ EXPECTED_COLUMNS: dict[str, set[str]] = {
         "run_id",
         "converter",
         "converter_version",
+        "redaction_version",
         "raw_sha256",
         "events_sha256",
         "event_count",

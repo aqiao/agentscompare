@@ -15,6 +15,7 @@ from agentscompare.events import (
     regenerate_events,
     serialize_envelope,
 )
+from agentscompare.redaction import REDACTION_VERSION
 from agentscompare.store import connect, migrate
 
 RECEIVED_AT = "2026-12-31T00:00:00+00:00"
@@ -202,6 +203,7 @@ def test_regeneration_is_byte_stable_and_rebuilds_sqlite(db, runtime_dir):
     assert result == RegenerateResult(
         converter=DEFAULT_CONVERTER,
         converter_version="1",
+        redaction_version=REDACTION_VERSION,
         event_count=4,
         sha256=hashlib.sha256(original_bytes).hexdigest(),
     )
@@ -212,6 +214,7 @@ def test_regeneration_is_byte_stable_and_rebuilds_sqlite(db, runtime_dir):
     ).fetchone()
     assert conversion["converter"] == DEFAULT_CONVERTER
     assert conversion["converter_version"] == "1"
+    assert conversion["redaction_version"] == REDACTION_VERSION
     assert conversion["event_count"] == 4
     assert conversion["events_sha256"] == result.sha256
 
