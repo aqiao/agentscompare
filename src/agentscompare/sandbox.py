@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -11,7 +12,7 @@ import sqlite3
 import stat
 import subprocess
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -29,6 +30,7 @@ _GIT_ENV_VARS = (
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
 )
 _BASE_COMMIT_PATTERN = re.compile(r"^[0-9a-f]{40}$")
+_GIT_CONFIG_DIGEST_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 
 
 @dataclass(frozen=True)
@@ -42,6 +44,7 @@ class Sandbox:
     run_id: str | None
     project_id: str | None
     created_at: str
+    git_config_digests: Mapping[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -109,6 +112,21 @@ def _clone_git(repo: Path, operation: str, *args: str) -> None:
         )
 
 
+def _git_config_digests(repo_dir: Path) -> dict[str, str]:
+    git_dir = repo_dir / ".git"
+    paths = [git_dir / "config", git_dir / "config.worktree"]
+    for name in ("hooks", "info"):
+        directory = git_dir / name
+        if directory.is_dir():
+            paths.extend(path for path in directory.rglob("*") if path.is_file())
+    digests = {
+        path.relative_to(git_dir).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in paths
+        if path.is_file()
+    }
+    return dict(sorted(digests.items()))
+
+
 def _write_metadata(path: Path, sandbox: Sandbox) -> None:
     metadata = {
         "schema_version": 1,
@@ -119,8 +137,10 @@ def _write_metadata(path: Path, sandbox: Sandbox) -> None:
         "branch": sandbox.branch,
         "created_at": sandbox.created_at,
     }
+    if sandbox.git_config_digests is not None:
+        metadata["git_config_digests"] = dict(sandbox.git_config_digests)
     content = json.dumps(metadata, ensure_ascii=False, indent=2) + "\n"
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
         stream.write(content)
     path.chmod(0o600)
@@ -219,6 +239,8 @@ def create_sandbox(
                     "stderr": head.stderr,
                 },
             )
+        sandbox = replace(sandbox, git_config_digests=_git_config_digests(sandbox.repo_dir))
+        _write_metadata(sandbox.path / "sandbox.json", sandbox)
     except BaseException as exc:
         try:
             partial_path, _ = _validate_sandbox_path(
@@ -301,6 +323,7 @@ def load_sandbox(path: Path, *, root: Path | None = None) -> Sandbox:
         run_id = metadata["run_id"]
         project_id = metadata["project_id"]
         created_at = metadata["created_at"]
+        git_config_digests = metadata.get("git_config_digests")
         if sandbox_id != sandbox_path.name:
             raise ValueError("sandbox_id 与目录名不一致")
         if not isinstance(base_commit, str) or _BASE_COMMIT_PATTERN.fullmatch(base_commit) is None:
@@ -312,6 +335,16 @@ def load_sandbox(path: Path, *, root: Path | None = None) -> Sandbox:
         for name, value in (("run_id", run_id), ("project_id", project_id)):
             if value is not None and not isinstance(value, str):
                 raise ValueError(f"{name} 必须是字符串或 null")
+        if git_config_digests is not None:
+            if not isinstance(git_config_digests, dict):
+                raise ValueError("git_config_digests 必须是字符串到 SHA-256 的映射")
+            for path, digest in git_config_digests.items():
+                if not isinstance(path, str):
+                    raise ValueError("git_config_digests 的路径必须是字符串")
+                if not isinstance(digest, str) or _GIT_CONFIG_DIGEST_PATTERN.fullmatch(
+                    digest
+                ) is None:
+                    raise ValueError("git_config_digests 的摘要必须是 64 位小写十六进制字符串")
     except (OSError, UnicodeError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
         raise AgentsCompareError(
             "sandbox_invalid", f"无法解析沙箱元数据 {metadata_path}：{exc}"
@@ -326,6 +359,7 @@ def load_sandbox(path: Path, *, root: Path | None = None) -> Sandbox:
         run_id=run_id,
         project_id=project_id,
         created_at=created_at,
+        git_config_digests=git_config_digests,
     )
 
 

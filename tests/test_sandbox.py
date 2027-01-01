@@ -439,6 +439,43 @@ def test_load_rejects_invalid_metadata_without_modifying_it(repo_history, sandbo
     assert metadata.read_text(encoding="utf-8") == "not json\n"
 
 
+def test_load_supports_legacy_metadata_without_git_config_digests(
+    repo_history, sandbox_root
+):
+    sandbox = create_sandbox(repo_history.path, repo_history.base)
+    metadata_path = sandbox.path / "sandbox.json"
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    del metadata["git_config_digests"]
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+    loaded = load_sandbox(sandbox.path)
+
+    assert loaded.git_config_digests is None
+
+
+@pytest.mark.parametrize(
+    "digests",
+    [
+        [],
+        "config",
+        {"config": "0" * 63},
+        {"config": "A" * 64},
+        {"config": 0},
+    ],
+)
+def test_load_rejects_invalid_git_config_digests(repo_history, sandbox_root, digests):
+    sandbox = create_sandbox(repo_history.path, repo_history.base)
+    metadata_path = sandbox.path / "sandbox.json"
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    metadata["git_config_digests"] = digests
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+    with pytest.raises(AgentsCompareError) as error:
+        load_sandbox(sandbox.path)
+
+    assert error.value.code == "sandbox_invalid"
+
+
 @pytest.mark.parametrize("mode", [0o000, 0o200, 0o300, 0o500, 0o600])
 def test_restricted_directories_are_removed(repo_history, sandbox_root, mode):
     sandbox = create_sandbox(repo_history.path, repo_history.base)
@@ -532,6 +569,12 @@ def test_metadata_records_frozen_fields(repo_history, sandbox_root):
         "base_commit": repo_history.base,
         "branch": "release",
         "created_at": sandbox.created_at,
+        "git_config_digests": dict(sandbox.git_config_digests),
     }
+    assert "config" in sandbox.git_config_digests
+    assert all(
+        len(digest) == 64 and digest == digest.lower()
+        for digest in sandbox.git_config_digests.values()
+    )
     assert git(sandbox.repo_dir, "branch", "-a").splitlines() == ["* release"]
     assert os.environ["AGENTSCOMPARE_SANDBOX_ROOT"] == str(sandbox_root)

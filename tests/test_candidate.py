@@ -1,0 +1,335 @@
+import hashlib
+import json
+import os
+import stat
+import subprocess
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from agentscompare.candidate import (
+    candidate_branch_name,
+    collect_candidate,
+)
+from agentscompare.errors import AgentsCompareError
+from agentscompare.sandbox import create_sandbox, load_sandbox
+
+
+@pytest.fixture(autouse=True)
+def isolated_git(tmp_path, monkeypatch):
+    for name in tuple(os.environ):
+        if name.startswith("GIT_"):
+            monkeypatch.delenv(name, raising=False)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+
+def run_git(*args: str) -> str:
+    result = subprocess.run(
+        ["git", *args], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout.strip()
+
+
+def git(repo: Path, *args: str) -> str:
+    return run_git("-C", str(repo), *args)
+
+
+@pytest.fixture
+def source_repo(tmp_path):
+    path = tmp_path / "source"
+    run_git("init", "-b", "main", str(path))
+    git(path, "config", "user.name", "Candidate Tests")
+    git(path, "config", "user.email", "tests@example.invalid")
+    (path / ".gitignore").write_text("*.tmp\nignored-dir/\n", encoding="utf-8")
+    (path / "tracked.txt").write_text("baseline\n", encoding="utf-8")
+    (path / "tracked.tmp").write_text("tracked despite ignore\n", encoding="utf-8")
+    (path / "deleted.txt").write_text("delete me\n", encoding="utf-8")
+    (path / "binary.bin").write_bytes(b"\x00\x01baseline\xff")
+    (path / "script.sh").write_text("#!/bin/sh\necho baseline\n", encoding="utf-8")
+    git(path, "add", ".")
+    git(path, "add", "-f", "tracked.tmp")
+    git(path, "commit", "-m", "baseline")
+    return path
+
+
+@pytest.fixture
+def sandbox(source_repo, tmp_path):
+    base = git(source_repo, "rev-parse", "HEAD")
+    return create_sandbox(source_repo, base, root=tmp_path / "sandboxes")
+
+
+def collect(sandbox):
+    return collect_candidate(
+        sandbox, requirement_id="REQ-1", task_id="TASK-1", run_id="RUN-1"
+    )
+
+
+def worktree_state(repo: Path, excluded=()):
+    excluded = tuple(excluded)
+    state = {}
+    for path in repo.rglob("*"):
+        relative = path.relative_to(repo).as_posix()
+        if relative == ".git" or relative.startswith(".git/"):
+            continue
+        if any(
+            relative == name or relative.startswith(f"{name.rstrip('/')}/")
+            for name in excluded
+        ):
+            continue
+        mode = path.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            continue
+        if stat.S_ISLNK(mode):
+            state[relative] = ("symlink", os.readlink(path))
+        else:
+            state[relative] = (bool(mode & 0o111), path.read_bytes())
+    return state
+
+
+def apply_patch(source_repo: Path, patch: bytes, tmp_path: Path) -> Path:
+    clone = tmp_path / "clone"
+    run_git("clone", "--no-hardlinks", str(source_repo), str(clone))
+    patch_path = tmp_path / "patch.diff"
+    patch_path.write_bytes(patch)
+    git(clone, "apply", "--index", str(patch_path))
+    return clone
+
+
+def manifest_bytes(snapshot) -> bytes:
+    manifest = snapshot.manifest(
+        patch_sha256=hashlib.sha256(snapshot.patch).hexdigest(),
+        patch_size=len(snapshot.patch),
+    )
+    return (json.dumps(manifest, ensure_ascii=True, indent=2, sort_keys=False) + "\n").encode()
+
+
+@pytest.mark.plan("A-14-AC1")
+@pytest.mark.plan("A-14-AC3")
+def test_patch_reproduces_all_worktree_changes_on_new_baseline_clone(
+    sandbox, source_repo, tmp_path
+):
+    (sandbox.repo_dir / "tracked.txt").write_text("changed\n", encoding="utf-8")
+    (sandbox.repo_dir / "tracked.tmp").write_text("still tracked\n", encoding="utf-8")
+    (sandbox.repo_dir / "deleted.txt").unlink()
+    (sandbox.repo_dir / "binary.bin").write_bytes(b"\x00\xff\x10changed\x00")
+    (sandbox.repo_dir / "script.sh").chmod(0o755)
+    (sandbox.repo_dir / "nested").mkdir()
+    (sandbox.repo_dir / "nested" / "new.txt").write_text("new file\n", encoding="utf-8")
+    (sandbox.repo_dir / "ignored.tmp").write_text("ignored\n", encoding="utf-8")
+    (sandbox.repo_dir / "ignored-dir").mkdir()
+    (sandbox.repo_dir / "ignored-dir" / "new.txt").write_text("ignored\n", encoding="utf-8")
+
+    snapshot = collect(sandbox)
+
+    assert snapshot.base_commit == git(source_repo, "rev-parse", "HEAD")
+    assert snapshot.agent_head == snapshot.base_commit
+    assert snapshot.agent_commits == ()
+    assert snapshot.has_changes is True
+    assert snapshot.branch == "agent/REQ-1/TASK-1/RUN-1"
+    assert snapshot.commit is not None
+    assert snapshot.git_config.changed is False
+    files = {file.path: file for file in snapshot.files}
+    assert set(files) == {
+        "binary.bin",
+        "deleted.txt",
+        "nested/new.txt",
+        "script.sh",
+        "tracked.tmp",
+        "tracked.txt",
+    }
+    assert files["binary.bin"].binary is True
+    assert files["deleted.txt"].status == "D"
+    assert files["deleted.txt"].old_mode == "100644"
+    assert files["deleted.txt"].new_mode is None
+    assert files["nested/new.txt"].status == "A"
+    assert files["nested/new.txt"].old_mode is None
+    assert files["script.sh"].old_mode == "100644"
+    assert files["script.sh"].new_mode == "100755"
+    assert b"GIT binary patch" in snapshot.patch
+    assert b"ignored.tmp" not in snapshot.patch
+    assert b"ignored-dir" not in snapshot.patch
+
+    clone = apply_patch(source_repo, snapshot.patch, tmp_path)
+
+    assert git(clone, "write-tree") == snapshot.tree
+    assert worktree_state(clone) == worktree_state(
+        sandbox.repo_dir, excluded=("ignored.tmp", "ignored-dir")
+    )
+    assert git(source_repo, "for-each-ref", "--format=%(refname)", "refs/heads/agent") == ""
+    assert git(sandbox.repo_dir, "rev-parse", f"refs/heads/{snapshot.branch}") == snapshot.commit
+
+
+@pytest.mark.plan("A-14-AC2")
+def test_agent_commits_and_uncommitted_changes_are_rebased_onto_base(
+    sandbox, source_repo, tmp_path
+):
+    git(sandbox.repo_dir, "config", "user.name", "Agent")
+    git(sandbox.repo_dir, "config", "user.email", "agent@example.invalid")
+    (sandbox.repo_dir / "tracked.txt").write_text("first commit\n", encoding="utf-8")
+    git(sandbox.repo_dir, "add", "tracked.txt")
+    git(sandbox.repo_dir, "commit", "-m", "agent first")
+    first = git(sandbox.repo_dir, "rev-parse", "HEAD")
+    (sandbox.repo_dir / "committed.txt").write_text("second commit\n", encoding="utf-8")
+    git(sandbox.repo_dir, "add", "committed.txt")
+    git(sandbox.repo_dir, "commit", "-m", "agent second")
+    second = git(sandbox.repo_dir, "rev-parse", "HEAD")
+    (sandbox.repo_dir / "tracked.txt").write_text("uncommitted final\n", encoding="utf-8")
+    (sandbox.repo_dir / "uncommitted.txt").write_text("not committed\n", encoding="utf-8")
+
+    snapshot = collect(sandbox)
+
+    assert snapshot.agent_head == second
+    assert snapshot.agent_commits == (first, second)
+    parents = git(sandbox.repo_dir, "show", "-s", "--format=%P", snapshot.commit)
+    assert parents == sandbox.base_commit
+    assert b"uncommitted final" in snapshot.patch
+    assert b"not committed" in snapshot.patch
+    assert {file.path for file in snapshot.files} == {
+        "committed.txt",
+        "tracked.txt",
+        "uncommitted.txt",
+    }
+    clone = apply_patch(source_repo, snapshot.patch, tmp_path)
+    assert git(clone, "write-tree") == snapshot.tree
+
+
+def test_repeated_collection_is_deterministic_and_rejects_branch_conflict(sandbox):
+    (sandbox.repo_dir / "tracked.txt").write_text("deterministic\n", encoding="utf-8")
+
+    first = collect(sandbox)
+    second = collect(sandbox)
+
+    assert first == second
+    assert first.commit == second.commit
+    assert manifest_bytes(first) == manifest_bytes(second)
+    assert b"created_at" not in manifest_bytes(first)
+
+    git(
+        sandbox.repo_dir,
+        "update-ref",
+        f"refs/heads/{first.branch}",
+        sandbox.base_commit,
+    )
+    with pytest.raises(AgentsCompareError) as error:
+        collect(sandbox)
+    assert error.value.code == "candidate_conflict"
+
+
+def test_git_config_audit_reports_changes_and_supports_legacy_metadata(sandbox):
+    unchanged = collect(sandbox)
+    assert unchanged.has_changes is False
+    assert unchanged.commit is None
+    assert unchanged.branch is None
+    assert unchanged.patch == b""
+    assert unchanged.files == ()
+    assert unchanged.git_config.baseline_recorded is True
+    assert unchanged.git_config.changed is False
+    assert unchanged.git_config.changed_paths == ()
+
+    with (sandbox.repo_dir / ".git" / "config").open("a", encoding="utf-8") as stream:
+        stream.write("\n[agent]\n\tchanged = true\n")
+    (sandbox.repo_dir / ".git" / "hooks").mkdir(exist_ok=True)
+    (sandbox.repo_dir / ".git" / "hooks" / "x").write_text("hook\n", encoding="utf-8")
+    baseline = dict(sandbox.git_config_digests)
+    baseline["info/removed"] = "0" * 64
+    changed = collect(replace(sandbox, git_config_digests=baseline))
+    assert changed.git_config.changed is True
+    assert changed.git_config.changed_paths == ("config", "hooks/x", "info/removed")
+
+    metadata_path = sandbox.path / "sandbox.json"
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    del metadata["git_config_digests"]
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+    legacy = load_sandbox(sandbox.path, root=sandbox.path.parent)
+    legacy_snapshot = collect(legacy)
+    assert legacy.git_config_digests is None
+    assert legacy_snapshot.git_config.baseline_recorded is False
+    assert legacy_snapshot.git_config.changed is None
+    assert legacy_snapshot.git_config.changed_paths == ()
+
+
+def test_agent_git_hooks_and_fsmonitor_are_never_executed(
+    sandbox, tmp_path, monkeypatch
+):
+    marker = tmp_path / "marker"
+    monkeypatch.setenv("CANDIDATE_TEST_MARKER", str(marker))
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    script = "#!/bin/sh\nprintf 'ran\\n' >> \"$CANDIDATE_TEST_MARKER\"\n"
+    for name in (
+        "applypatch-msg",
+        "commit-msg",
+        "fsmonitor-watchman",
+        "post-checkout",
+        "post-commit",
+        "post-rewrite",
+        "pre-auto-gc",
+        "pre-commit",
+    ):
+        hook = hooks / name
+        hook.write_text(script, encoding="utf-8")
+        hook.chmod(0o755)
+    git(sandbox.repo_dir, "config", "core.hooksPath", str(hooks))
+    git(sandbox.repo_dir, "config", "core.fsmonitor", str(hooks / "fsmonitor-watchman"))
+    git(sandbox.repo_dir, "config", "diff.external", str(hooks / "post-commit"))
+    (sandbox.repo_dir / "tracked.txt").write_text("safe collection\n", encoding="utf-8")
+
+    snapshot = collect(sandbox)
+
+    assert snapshot.has_changes is True
+    assert snapshot.git_config.changed is True
+    assert snapshot.git_config.changed_paths == ("config",)
+    assert not marker.exists()
+
+
+def test_collection_preserves_real_index_worktree_and_source_repository(
+    sandbox, source_repo
+):
+    (sandbox.repo_dir / "tracked.txt").write_text("changed\n", encoding="utf-8")
+    (sandbox.repo_dir / "new.txt").write_text("new\n", encoding="utf-8")
+    index = sandbox.repo_dir / ".git" / "index"
+    index_before = index.read_bytes()
+    worktree_before = worktree_state(sandbox.repo_dir)
+    source_refs_before = git(source_repo, "for-each-ref")
+
+    snapshot = collect(sandbox)
+
+    assert snapshot.has_changes is True
+    assert index.read_bytes() == index_before
+    assert worktree_state(sandbox.repo_dir) == worktree_before
+    assert git(source_repo, "for-each-ref") == source_refs_before
+    assert git(source_repo, "for-each-ref", "refs/heads/agent") == ""
+
+
+def test_unresolvable_agent_head_falls_back_to_base_tree(sandbox):
+    (sandbox.repo_dir / ".git" / "HEAD").unlink()
+    (sandbox.repo_dir / "tracked.txt").write_text("without head\n", encoding="utf-8")
+
+    snapshot = collect(sandbox)
+
+    assert snapshot.agent_head is None
+    assert snapshot.agent_commits == ()
+    assert snapshot.has_changes is True
+    (sandbox.repo_dir / ".git" / "HEAD").write_text(
+        f"{sandbox.base_commit}\n", encoding="ascii"
+    )
+    parents = git(sandbox.repo_dir, "show", "-s", "--format=%P", snapshot.commit)
+    assert parents == sandbox.base_commit
+
+
+def test_candidate_branch_validation_and_missing_git(monkeypatch, tmp_path):
+    assert candidate_branch_name("REQ", "TASK", "RUN") == "agent/REQ/TASK/RUN"
+    with pytest.raises(AgentsCompareError) as error:
+        candidate_branch_name("REQ", "..", "RUN")
+    assert error.value.code == "candidate_branch_invalid"
+
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    with pytest.raises(AgentsCompareError) as error:
+        candidate_branch_name("REQ", "TASK", "RUN")
+    assert error.value.code == "git_not_found"
