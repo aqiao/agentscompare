@@ -6,7 +6,12 @@
 from __future__ import annotations
 
 import io
+import json
+import os
+import sqlite3
+import subprocess
 import sys
+import time
 from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated, NoReturn
@@ -14,7 +19,7 @@ from typing import Annotated, NoReturn
 import typer
 import typer.main
 
-from agentscompare import __version__, paths, store
+from agentscompare import __version__, paths, run_service, store
 from agentscompare.errors import AgentsCompareError
 from agentscompare.metering import collect_run_usage
 from agentscompare.output import emit_error, emit_ok
@@ -45,6 +50,8 @@ pricebook_app = typer.Typer(help="校验版本化价目表。")
 app.add_typer(pricebook_app, name="pricebook")
 usage_app = typer.Typer(help="采集 Run 级用量并生成成本记录。")
 app.add_typer(usage_app, name="usage")
+run_app = typer.Typer(help="启动、观察、取消和回收 Run。")
+app.add_typer(run_app, name="run")
 
 
 @app.callback(invoke_without_command=True)
@@ -164,6 +171,242 @@ def usage_collect(
         conn.close()
 
     _emit_data(ctx, result.to_dict())
+
+
+def _open_run_connection() -> sqlite3.Connection:
+    conn = store.connect(store.default_db_path())
+    store.migrate(conn)
+    return conn
+
+
+def _fake_scenario_option(value: str | None) -> str | dict | None:
+    if value is None:
+        return None
+    path = Path(value).expanduser()
+    if path.suffix != ".json" or not path.is_file():
+        return value
+    try:
+        scenario = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise AgentsCompareError(
+            "run_fake_scenario_invalid",
+            f"无法读取 Fake 场景：{path}",
+            {"path": str(path), "error": str(exc)},
+        ) from exc
+    if not isinstance(scenario, dict):
+        raise AgentsCompareError(
+            "run_fake_scenario_invalid", "Fake 场景文件必须包含 JSON object"
+        )
+    return scenario
+
+
+def _start_detached_worker(run_id: str) -> int:
+    log_path = paths.runtime_root() / "runs" / run_id / "worker.log"
+    descriptor = os.open(
+        log_path,
+        os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        os.fchmod(descriptor, 0o600)
+        process = subprocess.Popen(
+            [sys.executable, "-m", "agentscompare.run_worker", run_id],
+            stdin=subprocess.DEVNULL,
+            stdout=descriptor,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            env=os.environ.copy(),
+        )
+    finally:
+        os.close(descriptor)
+    return process.pid
+
+
+@run_app.command("start")
+def run_start(
+    ctx: typer.Context,
+    task_id: str,
+    agent: Annotated[str, typer.Option("--agent", help="执行 Agent：fake 或 kimi。")],
+    task_version: Annotated[
+        int | None, typer.Option("--task-version", min=1, help="指定 Task 版本。")
+    ] = None,
+    model: Annotated[str | None, typer.Option("--model", help="固定模型名称。")] = None,
+    fake_scenario: Annotated[
+        str | None, typer.Option("--fake-scenario", help="内置场景名称或 JSON 文件路径。")
+    ] = None,
+    timeout_seconds: Annotated[
+        float | None, typer.Option("--timeout", help="Agent 执行超时秒数。")
+    ] = None,
+    price_book: Annotated[
+        Path | None, typer.Option("--price-book", help="价目表 YAML 文件。")
+    ] = None,
+    kimi_profile_root: Annotated[
+        Path | None, typer.Option("--kimi-profile", help="Kimi 受控 profile 目录。")
+    ] = None,
+    detach: Annotated[
+        bool, typer.Option("--detach", help="在独立 worker 进程中执行并立即返回。")
+    ] = False,
+) -> None:
+    """创建并执行 Task Run。"""
+    options = run_service.StartOptions(
+        agent=agent,
+        model=model,
+        fake_scenario=_fake_scenario_option(fake_scenario),
+        timeout_seconds=timeout_seconds,
+        price_book=price_book,
+        kimi_profile_root=kimi_profile_root,
+    )
+    conn = _open_run_connection()
+    try:
+        run = run_service.prepare_start(conn, task_id, options, task_version=task_version)
+        if detach:
+            data = {
+                "run_id": run.id,
+                "status": "created",
+                "detached": True,
+                "worker_pid": _start_detached_worker(run.id),
+            }
+        else:
+            data = run_service.execute_and_finalize(conn, run.id)
+    finally:
+        conn.close()
+
+    _emit_data(ctx, data)
+
+
+def _print_new_events(conn: sqlite3.Connection, run_id: str, last_sequence: int) -> int:
+    rows = conn.execute(
+        """
+        SELECT sequence, event_type, payload FROM event
+        WHERE run_id = ? AND sequence > ? ORDER BY sequence
+        """,
+        (run_id, last_sequence),
+    ).fetchall()
+    for row in rows:
+        summary = json.dumps(
+            json.loads(row["payload"]), ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        )
+        typer.echo(redact_text(f"#{row['sequence']} {row['event_type']} {summary}"))
+    return rows[-1]["sequence"] if rows else last_sequence
+
+
+def _wait_with_events(run_id: str, timeout: float) -> dict:
+    if timeout < 0:
+        raise AgentsCompareError(
+            "run_watch_options_invalid", "timeout 不能为负数，poll 必须大于零"
+        )
+    deadline = time.monotonic() + timeout
+    last_sequence = 0
+    while True:
+        conn = _open_run_connection()
+        try:
+            snapshot = run_service.watch_snapshot(conn, run_id)
+            last_sequence = _print_new_events(conn, run_id, last_sequence)
+        finally:
+            conn.close()
+        if snapshot["finalized"]:
+            return snapshot
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            code = (
+                "run_cancel_timeout"
+                if snapshot["cancel_requested_at"] is not None
+                else "run_watch_timeout"
+            )
+            raise AgentsCompareError(
+                code,
+                f"等待 Run {run_id} 收尾超时",
+                {"run_id": run_id, "timeout": timeout},
+            )
+        time.sleep(min(0.1, remaining))
+
+
+@run_app.command("watch")
+def run_watch(
+    ctx: typer.Context,
+    run_id: str,
+    no_wait: Annotated[
+        bool, typer.Option("--no-wait", help="只输出当前快照，不等待收尾。")
+    ] = False,
+    timeout: Annotated[
+        float, typer.Option("--timeout", help="等待收尾的超时秒数。")
+    ] = 600,
+) -> None:
+    """观察 Run 状态，文本模式下持续打印新标准事件。"""
+    text_events = not ctx.obj["json"]
+    if no_wait:
+        conn = _open_run_connection()
+        try:
+            data = run_service.watch_snapshot(conn, run_id)
+            if text_events:
+                _print_new_events(conn, run_id, 0)
+        finally:
+            conn.close()
+    elif text_events:
+        data = _wait_with_events(run_id, timeout)
+    else:
+        data = run_service.wait_finalized(_open_run_connection, run_id, timeout=timeout)
+
+    _emit_data(ctx, data)
+
+
+@run_app.command("cancel")
+def run_cancel(
+    ctx: typer.Context,
+    run_id: str,
+    reason: Annotated[
+        str, typer.Option("--reason", help="取消原因。")
+    ] = "user_cancel",
+    no_wait: Annotated[
+        bool, typer.Option("--no-wait", help="只请求取消，不等待收尾。")
+    ] = False,
+    timeout: Annotated[
+        float, typer.Option("--timeout", help="等待收尾的超时秒数。")
+    ] = 60,
+) -> None:
+    """请求取消活动 Run，并等待沙箱清理和证据归档。"""
+    conn = _open_run_connection()
+    try:
+        data = run_service.request_run_cancel(conn, run_id, reason)
+    finally:
+        conn.close()
+
+    if not no_wait:
+        if not data["finalized"]:
+            snapshot = run_service.wait_finalized(
+                _open_run_connection, run_id, timeout=timeout
+            )
+            conn = _open_run_connection()
+            try:
+                finalized = run_service.finalize_run(conn, run_id)
+            finally:
+                conn.close()
+            data.update(
+                status=snapshot["status"],
+                finalized=True,
+                sandbox_removed=finalized["sandbox_removed"],
+            )
+        data["waited"] = True
+
+    _emit_data(ctx, data)
+
+
+@run_app.command("collect")
+def run_collect(
+    ctx: typer.Context,
+    run_id: str,
+    price_book: Annotated[
+        Path | None, typer.Option("--price-book", help="价目表 YAML 文件。")
+    ] = None,
+) -> None:
+    """回收候选产物、用量、成本和完整追溯信息。"""
+    conn = _open_run_connection()
+    try:
+        data = run_service.collect(conn, run_id, price_book=price_book)
+    finally:
+        conn.close()
+
+    _emit_data(ctx, data)
 
 
 @task_app.command("approve")
