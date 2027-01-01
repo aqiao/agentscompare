@@ -16,6 +16,7 @@ import typer.main
 from agentscompare import __version__, paths, store
 from agentscompare.errors import AgentsCompareError
 from agentscompare.output import emit_error, emit_ok
+from agentscompare.pricebook import load_price_book
 from agentscompare.projects import register_project
 from agentscompare.specs import check_spec
 from agentscompare.tasks import (
@@ -37,6 +38,8 @@ requirement_app = typer.Typer(help="管理 Requirement 规格。")
 app.add_typer(requirement_app, name="requirement")
 task_app = typer.Typer(help="校验、查询和批准 Task。")
 app.add_typer(task_app, name="task")
+pricebook_app = typer.Typer(help="校验版本化价目表。")
+app.add_typer(pricebook_app, name="pricebook")
 
 
 @app.callback(invoke_without_command=True)
@@ -119,6 +122,24 @@ def task_validate(ctx: typer.Context, spec_path: Path) -> None:
         "order": spec.order,
     }
     _emit_data(ctx, data)
+
+
+@pricebook_app.command("validate")
+def pricebook_validate(ctx: typer.Context, path: Path) -> None:
+    """只校验价目表文件，不访问数据库。"""
+    book = load_price_book(path)
+    _emit_data(
+        ctx,
+        {
+            "path": str(book.path),
+            "version": book.version,
+            "effective_from": book.effective_from,
+            "currency": book.currency,
+            "source": book.source,
+            "sha256": book.sha256,
+            "item_count": len(book.items),
+        },
+    )
 
 
 @task_app.command("approve")
