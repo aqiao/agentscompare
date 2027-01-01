@@ -200,6 +200,106 @@ def test_patch_preserves_crlf_with_worktree_text_attributes(sandbox, source_repo
     assert git(clone, "write-tree") == snapshot.tree
 
 
+@pytest.mark.plan("A-14-AC1")
+@pytest.mark.parametrize(
+    ("attributes", "filename"),
+    [
+        ("*.bat text eol=crlf\n", "a.bat"),
+        ("* text=auto eol=crlf\n", "a.txt"),
+        ("*.c ident\n", "a.c"),
+    ],
+)
+def test_checkout_converted_baseline_files_do_not_create_candidate(
+    source_repo, tmp_path, attributes, filename
+):
+    (source_repo / ".gitattributes").write_text(attributes, encoding="utf-8")
+    (source_repo / filename).write_bytes(b"first\n$Id$\nsecond\n")
+    git(source_repo, "add", ".gitattributes", filename)
+    git(source_repo, "commit", "-m", "checkout conversion baseline")
+    base = git(source_repo, "rev-parse", "HEAD")
+    sandbox = create_sandbox(source_repo, base, root=tmp_path / "sandboxes")
+    checked_out = (sandbox.repo_dir / filename).read_bytes()
+    if "ident" in attributes:
+        assert b"$Id: " in checked_out
+    else:
+        assert b"\r\n" in checked_out
+
+    snapshot = collect(sandbox)
+
+    assert snapshot.has_changes is False
+    assert snapshot.commit is None
+    assert snapshot.branch is None
+    assert snapshot.files == ()
+    assert snapshot.patch == b""
+
+
+@pytest.mark.plan("A-14-AC1")
+@pytest.mark.parametrize(
+    ("attributes", "filename"),
+    [
+        ("*.bat text eol=crlf\n", "a.bat"),
+        ("* text=auto eol=crlf\n", "a.txt"),
+    ],
+)
+def test_crlf_single_line_change_has_minimal_patch_and_reproduces_worktree(
+    source_repo, tmp_path, attributes, filename
+):
+    (source_repo / ".gitattributes").write_text(attributes, encoding="utf-8")
+    (source_repo / filename).write_bytes(b"first\nsecond\nthird\n")
+    git(source_repo, "add", ".gitattributes", filename)
+    git(source_repo, "commit", "-m", "CRLF baseline")
+    base = git(source_repo, "rev-parse", "HEAD")
+    sandbox = create_sandbox(source_repo, base, root=tmp_path / "sandboxes")
+    path = sandbox.repo_dir / filename
+    original = path.read_bytes()
+    assert original == b"first\r\nsecond\r\nthird\r\n"
+    path.write_bytes(original.replace(b"second\r\n", b"changed\r\n"))
+
+    snapshot = collect(sandbox)
+
+    assert [file.path for file in snapshot.files] == [filename]
+    assert b"\n-second\n+changed\n" in snapshot.patch
+    assert b"\n-first\n" not in snapshot.patch
+    assert b"\n-third\n" not in snapshot.patch
+    clone = apply_patch(source_repo, snapshot.patch, tmp_path)
+    assert git(clone, "write-tree") == snapshot.tree
+    assert worktree_state(clone) == worktree_state(sandbox.repo_dir)
+
+
+@pytest.mark.plan("A-14-AC1")
+def test_host_autocrlf_does_not_change_sandbox_checkout(source_repo, tmp_path):
+    git(source_repo, "config", "--global", "core.autocrlf", "true")
+    base = git(source_repo, "rev-parse", "HEAD")
+
+    sandbox = create_sandbox(source_repo, base, root=tmp_path / "sandboxes")
+
+    assert (sandbox.repo_dir / "tracked.txt").read_bytes() == b"baseline\n"
+    snapshot = collect(sandbox)
+    assert snapshot.has_changes is False
+    assert snapshot.patch == b""
+
+
+def test_lossy_eol_normalization_falls_back_to_raw_worktree_bytes(source_repo, tmp_path):
+    (source_repo / ".gitattributes").write_text("*.txt text eol=crlf\n", encoding="utf-8")
+    (source_repo / "mixed.txt").write_bytes(b"first\nsecond\nthird\n")
+    git(source_repo, "add", ".gitattributes", "mixed.txt")
+    git(source_repo, "commit", "-m", "CRLF baseline")
+    base = git(source_repo, "rev-parse", "HEAD")
+    sandbox = create_sandbox(source_repo, base, root=tmp_path / "sandboxes")
+    mixed = b"first\r\nsecond\nthird\r\n"
+    (sandbox.repo_dir / "mixed.txt").write_bytes(mixed)
+
+    snapshot = collect(sandbox)
+
+    result = subprocess.run(
+        ["git", "-C", str(sandbox.repo_dir), "show", f"{snapshot.tree}:mixed.txt"],
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == mixed
+
+
 @pytest.mark.plan("A-14-AC2")
 def test_agent_commits_and_uncommitted_changes_are_rebased_onto_base(
     sandbox, source_repo, tmp_path

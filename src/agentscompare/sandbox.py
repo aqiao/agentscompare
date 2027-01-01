@@ -11,6 +11,7 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -62,8 +63,21 @@ def _root_path(root: Path | None) -> Path:
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
-    for name in _GIT_ENV_VARS:
-        env.pop(name, None)
+    for name in tuple(env):
+        if name in _GIT_ENV_VARS or name == "GIT_CONFIG_PARAMETERS" or name.startswith(
+            "GIT_CONFIG_"
+        ):
+            env.pop(name, None)
+    env.update(
+        {
+            "GIT_OPTIONAL_LOCKS": "0",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_SYSTEM": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_COUNT": "0",
+            "GIT_ATTR_NOSYSTEM": "1",
+        }
+    )
     try:
         return subprocess.run(
             ["git", "-C", str(repo), *args],
@@ -144,7 +158,7 @@ def _git_config_digests(repo_dir: Path) -> dict[str, str]:
     return dict(sorted(digests.items()))
 
 
-def _write_metadata(path: Path, sandbox: Sandbox) -> None:
+def _write_metadata(path: Path, sandbox: Sandbox, *, atomic_replace: bool = False) -> None:
     metadata = {
         "schema_version": 1,
         "sandbox_id": sandbox.id,
@@ -157,10 +171,22 @@ def _write_metadata(path: Path, sandbox: Sandbox) -> None:
     if sandbox.git_config_digests is not None:
         metadata["git_config_digests"] = dict(sandbox.git_config_digests)
     content = json.dumps(metadata, ensure_ascii=False, indent=2) + "\n"
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-        stream.write(content)
-    path.chmod(0o600)
+    if not atomic_replace:
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write(content)
+        path.chmod(0o600)
+        return
+
+    descriptor, temporary_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    temporary_path = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write(content)
+        temporary_path.chmod(0o600)
+        os.replace(temporary_path, path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
 
 
 def create_sandbox(
@@ -257,7 +283,7 @@ def create_sandbox(
                 },
             )
         sandbox = replace(sandbox, git_config_digests=_git_config_digests(sandbox.repo_dir))
-        _write_metadata(sandbox.path / "sandbox.json", sandbox)
+        _write_metadata(sandbox.path / "sandbox.json", sandbox, atomic_replace=True)
     except BaseException as exc:
         try:
             partial_path, _ = _validate_sandbox_path(

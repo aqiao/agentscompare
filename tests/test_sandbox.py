@@ -366,6 +366,34 @@ def test_metadata_failure_cleans_incomplete_sandbox(
     assert list(sandbox_root.iterdir()) == []
 
 
+def test_metadata_rewrite_is_atomic_and_initial_write_is_exclusive(
+    repo_history, sandbox_root, monkeypatch
+):
+    sandbox = create_sandbox(repo_history.path, repo_history.base)
+    metadata_path = sandbox.path / "sandbox.json"
+    original = metadata_path.read_bytes()
+    updated = replace(sandbox, run_id="updated-run")
+    original_replace = sandbox_module.os.replace
+
+    def fail_replace(source, target):
+        assert Path(source).parent == metadata_path.parent
+        assert Path(target) == metadata_path
+        raise OSError("模拟原子替换失败")
+
+    monkeypatch.setattr(sandbox_module.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="模拟原子替换失败"):
+        sandbox_module._write_metadata(metadata_path, updated, atomic_replace=True)
+
+    assert metadata_path.read_bytes() == original
+    assert list(metadata_path.parent.glob(f".{metadata_path.name}.*")) == []
+    monkeypatch.setattr(sandbox_module.os, "replace", original_replace)
+    sandbox_module._write_metadata(metadata_path, updated, atomic_replace=True)
+    assert load_sandbox(sandbox.path).run_id == "updated-run"
+    with pytest.raises(FileExistsError):
+        sandbox_module._write_metadata(metadata_path, sandbox)
+    assert load_sandbox(sandbox.path).run_id == "updated-run"
+
+
 def test_prepare_run_sandbox_records_path_and_rejects_reassignment(
     db, ready_task, sandbox_root
 ):

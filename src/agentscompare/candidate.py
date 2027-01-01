@@ -239,9 +239,6 @@ def _prepare_git_metadata(
             encoding="utf-8",
         )
         (metadata / "info").mkdir()
-        (metadata / "info" / "attributes").write_text(
-            "* -text -eol -ident -working-tree-encoding\n", encoding="utf-8"
-        )
     except OSError as exc:
         raise AgentsCompareError(
             "changed_files_failed",
@@ -361,7 +358,7 @@ def _changed_files(raw: bytes, numstat: bytes, run_id: str) -> tuple[ChangedFile
 
 def _index_entries(
     metadata: Path, env: dict[str, str], run_id: str
-) -> dict[str, str]:
+) -> dict[str, tuple[str, str]]:
     result = _checked_git(
         run_id,
         env,
@@ -382,8 +379,15 @@ def _index_entries(
                 "git ls-files 返回了无法识别的记录",
                 {"run_id": run_id, "stderr": ""},
             )
-        mode = fields[0].split(b" ", 1)[0]
-        entries[os.fsdecode(fields[1])] = os.fsdecode(mode)
+        object_fields = fields[0].split()
+        if len(object_fields) != 3:
+            raise AgentsCompareError(
+                "changed_files_failed",
+                "git ls-files 返回了无法识别的记录",
+                {"run_id": run_id, "stderr": ""},
+            )
+        mode, object_id, _stage = object_fields
+        entries[os.fsdecode(fields[1])] = (os.fsdecode(mode), os.fsdecode(object_id))
     return entries
 
 
@@ -623,13 +627,13 @@ def _add_worktree_file(
     except OSError as exc:
         raise AgentsCompareError(
             "changed_files_failed",
-            f"无法读取嵌套仓库候选文件 {relative}：{exc}",
+            f"无法读取候选文件 {relative}：{exc}",
             {"run_id": run_id, "stderr": str(exc)[-4000:]},
         ) from exc
     object_id = _checked_git(
         run_id,
         env,
-        f"无法写入嵌套仓库候选文件 {relative}",
+        f"无法写入候选文件 {relative}",
         f"--git-dir={metadata}",
         "hash-object",
         "-w",
@@ -640,7 +644,7 @@ def _add_worktree_file(
     _checked_git(
         run_id,
         env,
-        f"无法把嵌套仓库文件加入候选索引 {relative}",
+        f"无法把文件加入候选索引 {relative}",
         f"--git-dir={metadata}",
         "update-index",
         "--add",
@@ -651,12 +655,83 @@ def _add_worktree_file(
     )
 
 
+def _checkout_blob(
+    metadata: Path,
+    env: dict[str, str],
+    repo_dir: Path,
+    relative: str,
+    object_id: str,
+    run_id: str,
+) -> bytes:
+    return _checked_git(
+        run_id,
+        env,
+        f"无法按仓库属性还原候选文件 {relative}",
+        f"--git-dir={metadata}",
+        f"--work-tree={repo_dir}",
+        "cat-file",
+        "--filters",
+        f"--path={relative}",
+        object_id,
+        cwd=repo_dir,
+    ).stdout
+
+
+def _preserve_worktree_content(
+    metadata: Path,
+    env: dict[str, str],
+    repo_dir: Path,
+    original_entries: dict[str, tuple[str, str]],
+    run_id: str,
+) -> None:
+    current_entries = _index_entries(metadata, env, run_id)
+    regular_modes = {"100644", "100755"}
+    for relative, (mode, object_id) in current_entries.items():
+        if mode not in regular_modes:
+            continue
+        original = original_entries.get(relative)
+        if original is None or original[0] not in regular_modes:
+            _add_worktree_file(metadata, env, repo_dir, relative, run_id)
+            continue
+        path = repo_dir / relative
+        try:
+            content = path.read_bytes()
+        except OSError as exc:
+            raise AgentsCompareError(
+                "changed_files_failed",
+                f"无法读取候选文件 {relative}：{exc}",
+                {"run_id": run_id, "stderr": str(exc)[-4000:]},
+            ) from exc
+        original_id = original[1]
+        if content == _checkout_blob(
+            metadata, env, repo_dir, relative, original_id, run_id
+        ):
+            if object_id != original_id:
+                _checked_git(
+                    run_id,
+                    env,
+                    f"无法保留候选文件的原始内容 {relative}",
+                    f"--git-dir={metadata}",
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    mode,
+                    original_id,
+                    relative,
+                )
+            continue
+        if content != _checkout_blob(metadata, env, repo_dir, relative, object_id, run_id):
+            _add_worktree_file(metadata, env, repo_dir, relative, run_id)
+
+
 def _add_worktree_to_index(
     metadata: Path, env: dict[str, str], sandbox: Sandbox, run_id: str
 ) -> None:
     git_dir = f"--git-dir={metadata}"
     index_entries = _index_entries(metadata, env, run_id)
-    current_gitlinks = {path for path, mode in index_entries.items() if mode == "160000"}
+    current_gitlinks = {
+        path for path, (mode, _object_id) in index_entries.items() if mode == "160000"
+    }
     baseline_gitlinks = current_gitlinks & _baseline_gitlink_paths(
         metadata, env, run_id, sandbox.base_commit
     )
@@ -742,7 +817,9 @@ def _add_worktree_to_index(
         "-A",
         "--",
         *pathspecs,
+        cwd=sandbox.repo_dir,
     )
+    _preserve_worktree_content(metadata, env, sandbox.repo_dir, index_entries, run_id)
     for path in nested_files:
         if path not in index_entries and path in ignored:
             continue
