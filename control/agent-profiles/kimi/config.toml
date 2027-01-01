@@ -1,0 +1,77 @@
+# Permission rule format: https://www.kimi.com/code/docs/en/kimi-code-cli/configuration/config-files.html#permission
+# Data location: https://www.kimi.com/code/docs/en/kimi-code-cli/configuration/data-locations.html
+
+[[permission.rules]]
+decision = "deny"
+pattern = "Bash"
+reason = "Shell commands are outside the controlled tool boundary"
+
+[[permission.rules]]
+decision = "deny"
+pattern = "WebSearch"
+reason = "Network access is disabled"
+
+[[permission.rules]]
+decision = "deny"
+pattern = "FetchURL"
+reason = "Network access is disabled"
+
+[[permission.rules]]
+decision = "deny"
+pattern = "Read(/*)"
+reason = "Absolute paths outside the working directory are disabled"
+
+[[permission.rules]]
+decision = "deny"
+pattern = "Write(/*)"
+reason = "Absolute paths outside the working directory are disabled"
+
+[[permission.rules]]
+decision = "deny"
+pattern = "Edit(/*)"
+reason = "Absolute paths outside the working directory are disabled"
+
+[[permission.rules]]
+decision = "deny"
+pattern = "Read(../*)"
+reason = "Parent-directory traversal is disabled"
+
+[[permission.rules]]
+decision = "deny"
+pattern = "Write(../*)"
+reason = "Parent-directory traversal is disabled"
+
+[[permission.rules]]
+decision = "deny"
+pattern = "Edit(../*)"
+reason = "Parent-directory traversal is disabled"
+
+[[permission.rules]]
+decision = "deny"
+pattern = "Read(*../*)"
+reason = "Nested parent-directory traversal is disabled"
+
+[[permission.rules]]
+decision = "deny"
+pattern = "Write(*../*)"
+reason = "Nested parent-directory traversal is disabled"
+
+[[permission.rules]]
+decision = "deny"
+pattern = "Edit(*../*)"
+reason = "Nested parent-directory traversal is disabled"
+
+[[permission.rules]]
+decision = "deny"
+pattern = "Read(~/*)"
+reason = "Home-directory paths are disabled"
+
+[[permission.rules]]
+decision = "deny"
+pattern = "Write(~/*)"
+reason = "Home-directory paths are disabled"
+
+[[permission.rules]]
+decision = "deny"
+pattern = "Edit(~/*)"
+reason = "Home-directory paths are disabled"
