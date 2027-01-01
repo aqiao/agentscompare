@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from agentscompare import store
+from agentscompare import paths, store
 from agentscompare.errors import AgentsCompareError
 from agentscompare.pricebook import (
     find_price_item,
@@ -49,6 +49,7 @@ def _run_validate(path: Path) -> subprocess.CompletedProcess[str]:
         text=True,
         cwd=ROOT,
         check=False,
+        timeout=10,
     )
 
 
@@ -75,15 +76,31 @@ def test_required_price_book_fields_are_validated_and_reported_by_cli(
     }
 
 
+def test_multiple_missing_required_fields_are_reported_once_each(tmp_path):
+    data = _price_book_data()
+    del data["currency"]
+    del data["source"]
+    path = _write_price_book(tmp_path, data)
+
+    issues = _invalid_issues(path)
+
+    assert [issue["path"] for issue in issues] == ["currency", "source"]
+
+
 @pytest.mark.parametrize(
     ("case", "expected_path"),
     [
+        ("version_trailing_newline", "version"),
         ("currency_format", "currency"),
+        ("currency_trailing_newline", "currency"),
         ("invalid_date", "effective_from"),
+        ("invalid_date_trailing_newline", "effective_from"),
         ("price_float", "items[0].prices.input"),
         ("price_int", "items[0].prices.input"),
         ("price_negative", "items[0].prices.input"),
         ("price_not_decimal", "items[0].prices.input"),
+        ("price_trailing_newline", "items[0].prices.input"),
+        ("price_unicode_digits", "items[0].prices.input"),
         ("duplicate_model", "items[1].model"),
         ("unit", "items[0].unit"),
         ("per_zero", "items[0].per"),
@@ -95,10 +112,16 @@ def test_required_price_book_fields_are_validated_and_reported_by_cli(
 def test_invalid_price_book_reports_field_path(tmp_path, case, expected_path):
     data = _price_book_data()
     item = data["items"][0]
-    if case == "currency_format":
+    if case == "version_trailing_newline":
+        data["version"] = "v1\n"
+    elif case == "currency_format":
         data["currency"] = "usd"
+    elif case == "currency_trailing_newline":
+        data["currency"] = "USD\n"
     elif case == "invalid_date":
         data["effective_from"] = "2025-02-30"
+    elif case == "invalid_date_trailing_newline":
+        data["effective_from"] = "2026-02-30\n"
     elif case == "price_float":
         item["prices"]["input"] = 1.25
     elif case == "price_int":
@@ -107,6 +130,10 @@ def test_invalid_price_book_reports_field_path(tmp_path, case, expected_path):
         item["prices"]["input"] = "-1.25"
     elif case == "price_not_decimal":
         item["prices"]["input"] = "1.2.3"
+    elif case == "price_trailing_newline":
+        item["prices"]["input"] = "1.0\n"
+    elif case == "price_unicode_digits":
+        item["prices"]["input"] = "١٢"
     elif case == "duplicate_model":
         data["items"].append(copy.deepcopy(item))
     elif case == "unit":
@@ -136,6 +163,20 @@ def test_invalid_unquoted_yaml_date_reports_effective_from(tmp_path):
     issues = _invalid_issues(path)
 
     assert "effective_from" in {issue["path"] for issue in issues}
+
+
+def test_self_referential_yaml_alias_is_rejected_by_loader_and_cli(tmp_path):
+    path = tmp_path / "price-book.yaml"
+    path.write_text("a: &x\n  b: *x\n", encoding="utf-8")
+
+    issues = _invalid_issues(path)
+
+    assert issues[0]["path"] == "$"
+    assert "不支持 YAML 别名" in issues[0]["message"]
+    proc = _run_validate(path)
+    assert proc.returncode == 1
+    payload = json.loads(proc.stdout)
+    assert payload["error"]["code"] == "price_book_invalid"
 
 
 def test_load_calculate_and_format_without_losing_decimal_precision():
@@ -188,6 +229,28 @@ def test_register_price_book_is_idempotent_and_rejects_changed_content(tmp_path)
             register_price_book(conn, changed_book)
         assert captured.value.code == "price_book_conflict"
         assert conn.execute("SELECT COUNT(*) FROM price_book").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
+def test_register_price_book_outside_current_workspace_uses_absolute_path(
+    tmp_path, monkeypatch
+):
+    other_workspace = tmp_path / "other-workspace"
+    (other_workspace / "control/pricing").mkdir(parents=True)
+    (other_workspace / "pyproject.toml").write_text("", encoding="utf-8")
+    book_path = other_workspace / "control/pricing/price-book.yaml"
+    book_path.write_bytes(VALID_PATH.read_bytes())
+    monkeypatch.setenv(paths.ENV_WORKSPACE, str(ROOT))
+    conn = store.connect(tmp_path / "state.db")
+    try:
+        store.migrate(conn)
+        book = load_price_book(book_path)
+
+        register_price_book(conn, book)
+
+        row = conn.execute("SELECT items_ref FROM price_book").fetchone()
+        assert row["items_ref"] == f"{book_path.resolve()}#sha256={book.sha256}"
     finally:
         conn.close()
 

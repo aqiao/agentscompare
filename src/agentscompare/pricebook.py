@@ -18,10 +18,10 @@ import yaml
 from agentscompare import paths, store
 from agentscompare.errors import AgentsCompareError
 
-_VERSION_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-_CURRENCY_PATTERN = re.compile(r"^[A-Z]{3}$")
-_DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_DECIMAL_PATTERN = r"^\d+(\.\d+)?$"
+_VERSION_PATTERN = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+_CURRENCY_PATTERN = re.compile(r"\A[A-Z]{3}\Z")
+_DATE_PATTERN = re.compile(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
+_DECIMAL_PATTERN = r"\A[0-9]+(\.[0-9]+)?\Z"
 
 _SCHEMA = {
     "type": "object",
@@ -75,6 +75,14 @@ _SCHEMA = {
 
 
 class _PriceBookLoader(yaml.SafeLoader):
+    def compose_node(self, parent: Any, index: Any) -> Any:
+        if self.check_event(yaml.AliasEvent):
+            event = self.peek_event()
+            raise yaml.constructor.ConstructorError(
+                None, None, "不支持 YAML 别名", event.start_mark
+            )
+        return super().compose_node(parent, index)
+
     def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
         self.flatten_mapping(node)
         mapping = {}
@@ -247,7 +255,8 @@ def _validation_issues(data: Any) -> list[dict[str, str]]:
                 )
             else:
                 seen[key] = index
-    return sorted(issues, key=lambda issue: (issue["path"], issue["message"]))
+    unique_issues = {(issue["path"], issue["message"]): issue for issue in issues}
+    return sorted(unique_issues.values(), key=lambda issue: (issue["path"], issue["message"]))
 
 
 def _invalid(path: Path, issues: list[dict[str, str]]) -> AgentsCompareError:
@@ -339,16 +348,11 @@ def format_amount(amount: Decimal) -> str:
 
 def _items_ref(book: PriceBook) -> str:
     book_path = book.path.resolve()
+    workspace = paths.workspace_root()
     try:
-        workspace = paths.workspace_root(book_path.parent)
-    except AgentsCompareError as exc:
-        if exc.code != "workspace_not_found":
-            raise
-    else:
-        try:
-            book_path = book_path.relative_to(workspace)
-        except ValueError:
-            pass
+        book_path = book_path.relative_to(workspace)
+    except ValueError:
+        pass
     return f"{book_path}#sha256={book.sha256}"
 
 
