@@ -317,3 +317,112 @@ def test_redaction_is_idempotent_and_deterministic():
     assert first == second
     assert redact_text(first) == first
     assert redact_value(redact_value({"payload": text})) == redact_value({"payload": text})
+
+
+def test_cookie_containing_placeholder_and_secret_is_fully_redacted():
+    result = redact_text("Cookie: a=<HOME>; session=REALSECRET")
+
+    assert "REALSECRET" not in result
+    assert result == "Cookie: [REDACTED:cookie]"
+
+
+def test_quoted_secret_containing_placeholder_is_fully_redacted():
+    result = redact_text('password="abc<HOME>REALSECRET"')
+
+    assert "REALSECRET" not in result
+    assert result == "password=[REDACTED:secret]"
+
+
+def test_pem_containing_placeholder_is_fully_redacted():
+    private_key = (
+        "-----BEGIN PRIVATE KEY-----\n"
+        "<HOME>\n"
+        "REALSECRET\n"
+        "-----END PRIVATE KEY-----"
+    )
+
+    result = redact_text(private_key)
+
+    assert "REALSECRET" not in result
+    assert result == "[REDACTED:secret]"
+
+
+@pytest.mark.parametrize(
+    ("source", "category"),
+    [
+        ({"password": "REALSECRET <HOME>"}, "secret"),
+        ({"authorization": "Basic REALSECRET <REDACTED_KEY>"}, "bearer_token"),
+        ({"cookie": "a=[REDACTED:email]; sid=REALSECRET"}, "cookie"),
+        ({"api_key": "prefix <HOME> REALSECRET"}, "api_key"),
+    ],
+)
+def test_sensitive_dict_values_mixing_placeholders_and_secrets_are_replaced(source, category):
+    result = redact_value(source)
+
+    assert result == {next(iter(source)): f"[REDACTED:{category}]"}
+    assert "REALSECRET" not in str(result)
+
+
+@pytest.mark.parametrize(
+    ("name", "category"),
+    [("api_key", "api_key"), ("password", "secret"), ("client_secret", "secret")],
+)
+def test_json_string_assignments_are_redacted(name, category):
+    result = redact_text(f'{{"{name}": "REALSECRET"}}')
+
+    assert "REALSECRET" not in result
+    assert result == f'{{"{name}": [REDACTED:{category}]}}'
+
+
+@pytest.mark.parametrize(
+    ("name", "category"), [("api_key", "api_key"), ("password", "secret")]
+)
+def test_escaped_json_string_assignments_are_redacted(name, category):
+    result = redact_text(rf'{{\"{name}\": \"REALSECRET\"}}')
+
+    assert "REALSECRET" not in result
+    assert result == rf'{{\"{name}\": [REDACTED:{category}]}}'
+
+
+@pytest.mark.parametrize("prefix", [r"x\n", r"x\t"])
+def test_sk_key_after_escaped_whitespace_is_redacted(prefix):
+    secret = "sk-abcdefghijklmnop"
+
+    result = redact_text(f"{prefix}{secret}")
+
+    assert secret not in result
+    assert result == f"{prefix}[REDACTED:api_key]"
+
+
+def test_github_token_followed_by_underscore_is_redacted():
+    secret = f"ghp_{'a' * 36}"
+
+    result = redact_text(f"{secret}_")
+
+    assert secret not in result
+    assert result == "[REDACTED:secret]_"
+
+
+def test_bearer_token_includes_colon():
+    result = redact_text("Bearer abc:REALSECRET")
+
+    assert "REALSECRET" not in result
+    assert result == "Bearer [REDACTED:bearer_token]"
+
+
+def test_adjacent_emails_are_both_redacted():
+    result = redact_text("first@example.com,second@example.com")
+
+    assert result == "[REDACTED:email],[REDACTED:email]"
+
+
+def test_long_non_email_input_is_returned_unchanged():
+    text = "a" * 40_000
+
+    assert redact_text(text) == text
+
+
+def test_redact_value_preserves_bearer_scheme_with_existing_placeholder():
+    source = {"authorization": "Bearer <REDACTED_KEY>"}
+
+    assert redact_value(source) == source

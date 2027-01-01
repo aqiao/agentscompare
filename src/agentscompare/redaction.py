@@ -16,31 +16,54 @@ _PRIVATE_KEY_RE = re.compile(
     r"-----END (?P=label)-----",
     re.DOTALL,
 )
-_BEARER_RE = re.compile(r"\b(Bearer[ \t]+)[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
+_BEARER_RE = re.compile(
+    r"\b(?P<scheme>Bearer[ \t]+)(?P<token>[^\s\"',;\\]+)", re.IGNORECASE
+)
 _COOKIE_RE = re.compile(
-    r"\b(Cookie|Set-Cookie)([ \t]*:[ \t]*)[^\r\n]*[^\s\r\n][^\r\n]*",
+    r"\b(?P<header>Cookie|Set-Cookie)(?P<separator>[ \t]*:[ \t]*)(?P<value>[^\r\n]+)",
     re.IGNORECASE,
 )
 _API_KEY_ASSIGNMENT_RE = re.compile(
     r"(?<![A-Za-z0-9_])"
-    r"(x-api-key|api[_-]?key|[A-Za-z0-9]+(?:_[A-Za-z0-9]+)*_API_KEY)"
-    r"([ \t]*[:=][ \t]*)"
-    r"(?:\"(?:\\.|[^\"\\\r\n])+\"|'(?:\\.|[^'\\\r\n])+'|[^\s,;]+)",
+    r"(?P<name>x-api-key|api[_-]?key|[A-Za-z0-9]+(?:_[A-Za-z0-9]+)*_API_KEY)"
+    r"(?P<key_quote>(?:\\[\"']|[\"'])?)"
+    r"(?P<separator>[ \t]*[:=][ \t]*)"
+    r"(?P<value>"
+    r"\\\"(?:\\.|[^\\\"\r\n])*\\\""
+    r"|\"(?:\\.|[^\"\\\r\n])*\""
+    r"|'(?:\\.|[^'\\\r\n])*'"
+    r"|\[REDACTED:(?:api_key|bearer_token|cookie|secret|email)\]"
+    r"|[^\s,;\]\}]+"
+    r")",
     re.IGNORECASE,
 )
-_SK_API_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{16,}")
+_SK_API_KEY_RE = re.compile(r"sk-[A-Za-z0-9_-]{16,}")
 _SECRET_ASSIGNMENT_RE = re.compile(
     r"(?<![A-Za-z0-9_])"
-    r"(access_token|refresh_token|auth_token|client_secret|password|secret)"
-    r"([ \t]*[:=][ \t]*)"
-    r"(?:\"(?:\\.|[^\"\\\r\n])+\"|'(?:\\.|[^'\\\r\n])+'|[^\s,;]+)",
+    r"(?P<name>access_token|refresh_token|auth_token|client_secret|password|secret)"
+    r"(?P<key_quote>(?:\\[\"']|[\"'])?)"
+    r"(?P<separator>[ \t]*[:=][ \t]*)"
+    r"(?P<value>"
+    r"\\\"(?:\\.|[^\\\"\r\n])*\\\""
+    r"|\"(?:\\.|[^\"\\\r\n])*\""
+    r"|'(?:\\.|[^'\\\r\n])*'"
+    r"|\[REDACTED:(?:api_key|bearer_token|cookie|secret|email)\]"
+    r"|[^\s,;\]\}]+"
+    r")",
     re.IGNORECASE,
 )
 _AWS_ACCESS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
-_GITHUB_TOKEN_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})\b")
+_GITHUB_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    r"gh[pousr]_[A-Za-z0-9]{36,}(?![A-Za-z0-9])"
+    r"|github_pat_[A-Za-z0-9_]{22,}(?![A-Za-z0-9_])"
+    r")"
+)
 _SLACK_TOKEN_RE = re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9-])")
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?![A-Za-z0-9_-])")
-_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
+)
 _PLACEHOLDER_RE = re.compile(
     r"(\[REDACTED:(?:api_key|bearer_token|cookie|secret|email)\]|"
     r"<REDACTED_(?:KEY|EMAIL|ACCOUNT)>|<SANDBOX>|<HOME>)"
@@ -61,19 +84,45 @@ _KEY_CATEGORIES = (
 )
 
 
+def _is_placeholder_value(value: str) -> bool:
+    value = value.strip()
+    for quote in ('"', "'", r'\"'):
+        if value.startswith(quote) and value.endswith(quote) and len(value) >= 2 * len(quote):
+            value = value[len(quote) : -len(quote)]
+            break
+    return _PLACEHOLDER_RE.fullmatch(value) is not None
+
+
+def _replace_bearer(match: re.Match[str]) -> str:
+    if _is_placeholder_value(match.group("token")):
+        return match.group(0)
+    return f"{match.group('scheme')}[REDACTED:bearer_token]"
+
+
+def _replace_cookie(match: re.Match[str]) -> str:
+    if _is_placeholder_value(match.group("value")):
+        return match.group(0)
+    return f"{match.group('header')}{match.group('separator')}[REDACTED:cookie]"
+
+
+def _replace_assignment(match: re.Match[str], category: str) -> str:
+    if _is_placeholder_value(match.group("value")):
+        return match.group(0)
+    return (
+        f"{match.group('name')}{match.group('key_quote')}{match.group('separator')}"
+        f"[REDACTED:{category}]"
+    )
+
+
 def _redact_text(text: str) -> str:
     text = _PRIVATE_KEY_RE.sub("[REDACTED:secret]", text)
-    text = _BEARER_RE.sub(lambda match: f"{match.group(1)}[REDACTED:bearer_token]", text)
-    text = _COOKIE_RE.sub(
-        lambda match: f"{match.group(1)}{match.group(2)}[REDACTED:cookie]", text
-    )
+    text = _BEARER_RE.sub(_replace_bearer, text)
+    text = _COOKIE_RE.sub(_replace_cookie, text)
     text = _API_KEY_ASSIGNMENT_RE.sub(
-        lambda match: f"{match.group(1)}{match.group(2)}[REDACTED:api_key]", text
+        lambda match: _replace_assignment(match, "api_key"), text
     )
     text = _SK_API_KEY_RE.sub("[REDACTED:api_key]", text)
-    text = _SECRET_ASSIGNMENT_RE.sub(
-        lambda match: f"{match.group(1)}{match.group(2)}[REDACTED:secret]", text
-    )
+    text = _SECRET_ASSIGNMENT_RE.sub(lambda match: _replace_assignment(match, "secret"), text)
     text = _AWS_ACCESS_KEY_RE.sub("[REDACTED:secret]", text)
     text = _GITHUB_TOKEN_RE.sub("[REDACTED:secret]", text)
     text = _SLACK_TOKEN_RE.sub("[REDACTED:secret]", text)
@@ -83,10 +132,7 @@ def _redact_text(text: str) -> str:
 
 def redact_text(text: str) -> str:
     """对字符串按版本 1 的全部规则执行脱敏，保留已有占位符。"""
-    return "".join(
-        part if _PLACEHOLDER_RE.fullmatch(part) else _redact_text(part)
-        for part in _PLACEHOLDER_RE.split(text)
-    )
+    return _redact_text(text)
 
 
 def _key_category(key: str) -> str | None:
@@ -103,11 +149,12 @@ def redact_value(value: Any) -> Any:
         for key, item in value.items():
             category = _key_category(key) if isinstance(key, str) else None
             if category is not None and isinstance(item, str):
-                redacted[key] = (
-                    redact_text(item)
-                    if _PLACEHOLDER_RE.search(item)
-                    else f"[REDACTED:{category}]"
+                bearer_match = _BEARER_RE.fullmatch(item)
+                is_placeholder = _PLACEHOLDER_RE.fullmatch(item) is not None or (
+                    bearer_match is not None
+                    and _PLACEHOLDER_RE.fullmatch(bearer_match.group("token")) is not None
                 )
+                redacted[key] = item if is_placeholder else f"[REDACTED:{category}]"
             else:
                 redacted[key] = redact_value(item)
         return redacted
