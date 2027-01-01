@@ -15,6 +15,10 @@ from agentscompare.adapters.kimi_profile import (
     effective_config_hash,
     load_kimi_profile,
 )
+from agentscompare.adapters.kimi_usage import (
+    collect_kimi_usage,
+    find_kimi_usage_source_files,
+)
 from agentscompare.adapters.process import (
     SubprocessAgentProcess,
     _read_control_json,
@@ -145,10 +149,7 @@ class KimiAdapter:
                 Capability.supports_session_resume: Unsupported(
                     Capability.supports_session_resume, "Each Run creates a new Kimi session"
                 ),
-                Capability.supports_usage_report: Unsupported(
-                    Capability.supports_usage_report,
-                    "Kimi usage is read from session_file by A-15",
-                ),
+                Capability.supports_usage_report: Supported(Capability.supports_usage_report),
                 Capability.supports_cost_report: Unsupported(
                     Capability.supports_cost_report, "Kimi adapter does not report cost"
                 ),
@@ -168,8 +169,8 @@ class KimiAdapter:
                     Capability.supports_clean_profile
                 ),
             },
-            usage_units=frozenset(),
-            usage_channels=frozenset(),
+            usage_units=frozenset({"token"}),
+            usage_channels=frozenset({"session_file"}),
         )
 
     def capabilities(self) -> AgentCapabilities:
@@ -272,10 +273,13 @@ class KimiAdapter:
             return replace(result, delivery="confirmed", native_status="completed")
         return replace(result, delivery="confirmed")
 
-    def collect_usage(self, prepared_run: PreparedRun) -> UsageRecords | Unsupported:
-        status = self._capabilities.query(Capability.supports_usage_report)
-        assert isinstance(status, Unsupported)
-        return status
+    def collect_usage(self, prepared_run: PreparedRun) -> UsageRecords:
+        session_id = _stdout_summary(prepared_run.control_dir / "stdout.log")[2]
+        return collect_kimi_usage(prepared_run, session_id=session_id)
+
+    def usage_source_files(self, prepared_run: PreparedRun) -> tuple[tuple[str, Path], ...]:
+        session_id = _stdout_summary(prepared_run.control_dir / "stdout.log")[2]
+        return find_kimi_usage_source_files(prepared_run, session_id=session_id)
 
     def collect_cost(self, prepared_run: PreparedRun) -> AgentCostReport | Unsupported:
         status = self._capabilities.query(Capability.supports_cost_report)

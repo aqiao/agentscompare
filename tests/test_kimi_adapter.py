@@ -8,6 +8,7 @@ import pytest
 
 from agentscompare.adapters import build_kimi_run_config, detect_kimi_version
 from agentscompare.adapters.kimi import KimiAdapter
+from agentscompare.adapters.kimi_usage import KIMI_USAGE_PARSER_VERSION
 from agentscompare.adapters.spi import (
     AgentProfile,
     ExecutionPolicy,
@@ -260,6 +261,7 @@ def test_lazy_adapter_registry_constructs_kimi_adapter():
     assert adapter.default_model == MODEL
 
 
+@pytest.mark.plan("A-15-AC1")
 def test_success_replay_collects_session_id_and_preserves_session_file(sandbox):
     adapter = make_adapter("success")
     prepared = prepare(adapter, sandbox)
@@ -292,6 +294,25 @@ def test_success_replay_collects_session_id_and_preserves_session_file(sandbox):
         / "wire.jsonl"
     )
     assert wire.is_file()
+
+    usage = adapter.collect_usage(prepared)
+    assert [(record.kind, record.quantity) for record in usage.records] == [
+        ("input", 1623),
+        ("output", 224),
+        ("cache_creation", 0),
+        ("input", 282),
+        ("output", 51),
+        ("cache_read", 1623),
+        ("cache_creation", 0),
+    ]
+    for record in usage.records:
+        assert record.channel == "session_file"
+        assert record.unit == "token"
+        assert record.model == MODEL
+        assert record.parser_version == KIMI_USAGE_PARSER_VERSION
+    assert adapter.usage_source_files(prepared) == (
+        ("kimi-session/agents/main/wire.jsonl", wire.resolve()),
+    )
 
 
 def test_collect_start_failure_is_not_sent_failed(sandbox):
