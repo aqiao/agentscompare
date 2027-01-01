@@ -372,7 +372,10 @@ def find_quality_fields(obj: Any) -> list[str]:
 
 AdapterFactory = Callable[..., AgentAdapter]
 _adapter_factories: dict[str, AdapterFactory] = {}
-_lazy_adapters = {"fake": "agentscompare.adapters.fake:FakeAdapter"}
+_lazy_adapters = {
+    "fake": "agentscompare.adapters.fake:FakeAdapter",
+    "kimi": "agentscompare.adapters.kimi:KimiAdapter",
+}
 
 
 def register_adapter(name: str, factory: AdapterFactory) -> None:
