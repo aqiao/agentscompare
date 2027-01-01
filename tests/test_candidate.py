@@ -13,7 +13,7 @@ from agentscompare.candidate import (
     collect_candidate,
 )
 from agentscompare.errors import AgentsCompareError
-from agentscompare.sandbox import create_sandbox, load_sandbox
+from agentscompare.sandbox import _git_config_digests, create_sandbox, load_sandbox
 
 
 @pytest.fixture(autouse=True)
@@ -75,7 +75,7 @@ def worktree_state(repo: Path, excluded=()):
     state = {}
     for path in repo.rglob("*"):
         relative = path.relative_to(repo).as_posix()
-        if relative == ".git" or relative.startswith(".git/"):
+        if ".git" in path.relative_to(repo).parts:
             continue
         if any(
             relative == name or relative.startswith(f"{name.rstrip('/')}/")
@@ -321,6 +321,136 @@ def test_unresolvable_agent_head_falls_back_to_base_tree(sandbox):
     )
     parents = git(sandbox.repo_dir, "show", "-s", "--format=%P", snapshot.commit)
     assert parents == sandbox.base_commit
+
+
+@pytest.mark.plan("A-14-AC1")
+@pytest.mark.parametrize("committed", [False, True])
+def test_nested_repositories_are_flattened_without_executing_their_config(
+    sandbox, source_repo, tmp_path, monkeypatch, committed
+):
+    nested = sandbox.repo_dir / "nested"
+    run_git("init", str(nested))
+    git(nested, "config", "user.name", "Nested Agent")
+    git(nested, "config", "user.email", "nested@example.invalid")
+    (nested / ".gitattributes").write_text("*.py filter=agent\n", encoding="utf-8")
+    (nested / "f.py").write_text("print('nested')\n", encoding="utf-8")
+    (nested / "ignored.tmp").write_text("ignored\n", encoding="utf-8")
+    if committed:
+        git(nested, "add", ".gitattributes", "f.py")
+        git(nested, "commit", "-m", "nested commit")
+        git(sandbox.repo_dir, "config", "user.name", "Outer Agent")
+        git(sandbox.repo_dir, "config", "user.email", "outer@example.invalid")
+        git(sandbox.repo_dir, "add", "nested")
+        git(sandbox.repo_dir, "commit", "-m", "record nested gitlink")
+        (nested / "f.py").write_text("print('changed after commit')\n", encoding="utf-8")
+
+    marker = tmp_path / "nested-config-marker"
+    monkeypatch.setenv("CANDIDATE_TEST_MARKER", str(marker))
+    script = tmp_path / "nested-command.sh"
+    script.write_text(
+        "#!/bin/sh\nprintf 'ran\\n' >> \"$CANDIDATE_TEST_MARKER\"\n/bin/cat\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    git(nested, "config", "core.fsmonitor", str(script))
+    git(nested, "config", "filter.agent.clean", str(script))
+    run_git("init", str(sandbox.repo_dir / "empty"))
+    (sandbox.repo_dir / "tracked.txt").write_text("outer change\n", encoding="utf-8")
+    index_before = (sandbox.repo_dir / ".git" / "index").read_bytes()
+    nested_config_before = (nested / ".git" / "config").read_bytes()
+
+    snapshot = collect(sandbox)
+
+    assert not marker.exists()
+    assert (sandbox.repo_dir / ".git" / "index").read_bytes() == index_before
+    assert (nested / ".git" / "config").read_bytes() == nested_config_before
+    assert {file.path for file in snapshot.files} == {
+        "nested/.gitattributes",
+        "nested/f.py",
+        "tracked.txt",
+    }
+    assert all(file.new_mode != "160000" for file in snapshot.files)
+    assert b"nested/ignored.tmp" not in snapshot.patch
+    assert b"empty" not in snapshot.patch
+
+    clone = apply_patch(source_repo, snapshot.patch, tmp_path)
+    assert git(clone, "write-tree") == snapshot.tree
+    assert worktree_state(clone) == worktree_state(
+        sandbox.repo_dir,
+        excluded=("ignored-dir", "nested/ignored.tmp"),
+    )
+
+
+def test_patch_and_manifest_do_not_depend_on_process_cwd(
+    sandbox, tmp_path, monkeypatch
+):
+    (sandbox.repo_dir / "tracked.txt").write_text("cwd independent\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    first = collect(sandbox)
+    attributes_dir = tmp_path / "attributes"
+    attributes_dir.mkdir()
+    (attributes_dir / ".gitattributes").write_text("*.txt binary\n", encoding="utf-8")
+
+    monkeypatch.chdir(attributes_dir)
+    second = collect(sandbox)
+
+    assert first.patch == second.patch
+    assert first.files == second.files
+    assert manifest_bytes(first) == manifest_bytes(second)
+    assert first.files[0].binary is False
+
+
+@pytest.mark.parametrize("name", ["objects", "refs"])
+def test_git_metadata_symlinks_are_rejected_before_writing_to_source(
+    sandbox, source_repo, name
+):
+    (sandbox.repo_dir / "tracked.txt").write_text("no source writes\n", encoding="utf-8")
+    metadata_path = sandbox.repo_dir / ".git" / name
+    metadata_path.rename(sandbox.repo_dir / ".git" / f"{name}-real")
+    metadata_path.symlink_to(source_repo / ".git" / name, target_is_directory=True)
+    source_refs_before = git(source_repo, "for-each-ref")
+
+    with pytest.raises(AgentsCompareError) as error:
+        collect(sandbox)
+
+    assert error.value.code == "changed_files_failed"
+    assert git(source_repo, "for-each-ref") == source_refs_before
+    assert git(source_repo, "for-each-ref", "refs/heads/agent") == ""
+
+
+def test_candidate_branch_parent_symlink_is_rejected(sandbox, source_repo):
+    (sandbox.repo_dir / "tracked.txt").write_text("no source branch\n", encoding="utf-8")
+    agent_refs = sandbox.repo_dir / ".git" / "refs" / "heads" / "agent"
+    agent_refs.symlink_to(source_repo / ".git" / "refs" / "heads", target_is_directory=True)
+
+    with pytest.raises(AgentsCompareError) as error:
+        collect(sandbox)
+
+    assert error.value.code == "changed_files_failed"
+    assert git(source_repo, "for-each-ref", "refs/heads/agent") == ""
+
+
+def test_git_config_audit_detects_all_symlink_changes(sandbox, tmp_path):
+    hooks = sandbox.repo_dir / ".git" / "hooks"
+    hooks.mkdir()
+    target = tmp_path / "same-content"
+    target.write_text("same content\n", encoding="utf-8")
+    same = hooks / "same"
+    same.write_bytes(target.read_bytes())
+    sandbox = replace(sandbox, git_config_digests=_git_config_digests(sandbox.repo_dir))
+    same.unlink()
+    same.symlink_to(target)
+    (hooks / "directory-link").symlink_to(tmp_path, target_is_directory=True)
+    (hooks / "dangling").symlink_to(tmp_path / "missing")
+
+    snapshot = collect(sandbox)
+
+    assert snapshot.git_config.changed is True
+    assert snapshot.git_config.changed_paths == (
+        "hooks/dangling",
+        "hooks/directory-link",
+        "hooks/same",
+    )
 
 
 def test_candidate_branch_validation_and_missing_git(monkeypatch, tmp_path):

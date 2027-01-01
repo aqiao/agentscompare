@@ -114,16 +114,33 @@ def _clone_git(repo: Path, operation: str, *args: str) -> None:
 
 def _git_config_digests(repo_dir: Path) -> dict[str, str]:
     git_dir = repo_dir / ".git"
-    paths = [git_dir / "config", git_dir / "config.worktree"]
-    for name in ("hooks", "info"):
-        directory = git_dir / name
-        if directory.is_dir():
-            paths.extend(path for path in directory.rglob("*") if path.is_file())
-    digests = {
-        path.relative_to(git_dir).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
-        for path in paths
-        if path.is_file()
-    }
+    paths = []
+
+    def collect(path: Path) -> None:
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            return
+        if stat.S_ISDIR(mode):
+            with os.scandir(path) as entries:
+                for entry in entries:
+                    collect(Path(entry.path))
+        else:
+            paths.append(path)
+
+    collect(git_dir / "config")
+    collect(git_dir / "config.worktree")
+    collect(git_dir / "hooks")
+    collect(git_dir / "info")
+    digests = {}
+    for path in paths:
+        if path.is_symlink():
+            content = b"symlink\0" + os.fsencode(os.readlink(path))
+        elif path.is_file():
+            content = path.read_bytes()
+        else:
+            content = f"other\0{stat.S_IFMT(path.lstat().st_mode)}".encode("ascii")
+        digests[path.relative_to(git_dir).as_posix()] = hashlib.sha256(content).hexdigest()
     return dict(sorted(digests.items()))
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -105,7 +106,10 @@ def _git_env() -> dict[str, str]:
 
 
 def _run_git(
-    env: dict[str, str], *args: str, input: bytes | None = None
+    env: dict[str, str],
+    *args: str,
+    input: bytes | None = None,
+    cwd: Path | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     try:
         return subprocess.run(
@@ -114,6 +118,7 @@ def _run_git(
             capture_output=True,
             check=False,
             env=env,
+            cwd=cwd,
         )
     except FileNotFoundError as exc:
         raise AgentsCompareError("git_not_found", "找不到 git，无法回收候选快照") from exc
@@ -125,8 +130,9 @@ def _checked_git(
     message: str,
     *args: str,
     input: bytes | None = None,
+    cwd: Path | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
-    result = _run_git(env, *args, input=input)
+    result = _run_git(env, *args, input=input, cwd=cwd)
     if result.returncode != 0:
         raise AgentsCompareError(
             "changed_files_failed",
@@ -151,14 +157,66 @@ def candidate_branch_name(requirement_id: str, task_id: str, run_id: str) -> str
     return branch
 
 
-def _prepare_git_metadata(sandbox: Sandbox, directory: Path, run_id: str) -> Path:
+def _require_real_directory(path: Path, run_id: str, description: str) -> None:
+    try:
+        mode = path.lstat().st_mode
+    except OSError as exc:
+        raise AgentsCompareError(
+            "changed_files_failed",
+            f"无法检查{description}：{exc}",
+            {"run_id": run_id, "stderr": str(exc)[-4000:]},
+        ) from exc
+    if not stat.S_ISDIR(mode):
+        raise AgentsCompareError(
+            "changed_files_failed",
+            f"{description}必须是真实目录：{path}",
+            {"run_id": run_id, "stderr": str(path)},
+        )
+
+
+def _validate_candidate_ref_path(source: Path, branch: str, run_id: str) -> None:
+    refs = source / "refs"
+    _require_real_directory(refs, run_id, "沙箱 Git refs")
+    current = refs
+    parts = ("heads", *branch.split("/"))
+    for index, part in enumerate(parts):
+        current = current / part
+        try:
+            mode = current.lstat().st_mode
+        except FileNotFoundError:
+            break
+        except OSError as exc:
+            raise AgentsCompareError(
+                "changed_files_failed",
+                f"无法检查候选分支路径：{exc}",
+                {"run_id": run_id, "stderr": str(exc)[-4000:]},
+            ) from exc
+        if index < len(parts) - 1 and not stat.S_ISDIR(mode):
+            raise AgentsCompareError(
+                "changed_files_failed",
+                f"候选分支的父路径必须是真实目录：{current}",
+                {"run_id": run_id, "stderr": str(current)},
+            )
+        if index == len(parts) - 1 and not stat.S_ISREG(mode):
+            raise AgentsCompareError(
+                "changed_files_failed",
+                f"候选分支引用必须是常规文件：{current}",
+                {"run_id": run_id, "stderr": str(current)},
+            )
+
+
+def _prepare_git_metadata(
+    sandbox: Sandbox, directory: Path, run_id: str, branch: str
+) -> Path:
     source = sandbox.repo_dir / ".git"
-    if not source.is_dir():
+    if not source.is_dir() or source.is_symlink():
         raise AgentsCompareError(
             "changed_files_failed",
             "沙箱仓库缺少独立 .git 目录",
             {"run_id": run_id, "stderr": str(source)},
         )
+    _require_real_directory(source / "objects", run_id, "沙箱 Git objects")
+    _validate_candidate_ref_path(source, branch, run_id)
     metadata = directory / "git-dir"
     metadata.mkdir(mode=0o700)
     try:
@@ -296,6 +354,214 @@ def _changed_files(raw: bytes, numstat: bytes, run_id: str) -> tuple[ChangedFile
     return tuple(sorted(files, key=lambda file: file.path))
 
 
+def _index_entries(
+    metadata: Path, env: dict[str, str], run_id: str
+) -> dict[str, str]:
+    result = _checked_git(
+        run_id,
+        env,
+        "无法读取候选索引",
+        f"--git-dir={metadata}",
+        "ls-files",
+        "--stage",
+        "-z",
+    )
+    entries = {}
+    for record in result.stdout.split(b"\0"):
+        if not record:
+            continue
+        fields = record.split(b"\t", 1)
+        if len(fields) != 2:
+            raise AgentsCompareError(
+                "changed_files_failed",
+                "git ls-files 返回了无法识别的记录",
+                {"run_id": run_id, "stderr": ""},
+            )
+        mode = fields[0].split(b" ", 1)[0]
+        entries[os.fsdecode(fields[1])] = os.fsdecode(mode)
+    return entries
+
+
+def _nested_repository_paths(repo_dir: Path, run_id: str) -> set[str]:
+    nested = set()
+
+    def scan(directory: Path, prefix: str) -> None:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                relative = f"{prefix}/{entry.name}" if prefix else entry.name
+                if entry.name == ".git":
+                    if prefix:
+                        nested.add(prefix)
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    scan(Path(entry.path), relative)
+
+    try:
+        scan(repo_dir, "")
+    except OSError as exc:
+        raise AgentsCompareError(
+            "changed_files_failed",
+            f"无法扫描沙箱中的嵌套仓库：{exc}",
+            {"run_id": run_id, "stderr": str(exc)[-4000:]},
+        ) from exc
+    return nested
+
+
+def _top_level_paths(paths: set[str]) -> set[str]:
+    return {
+        path
+        for path in paths
+        if not any(path.startswith(f"{parent}/") for parent in paths)
+    }
+
+
+def _nested_worktree_files(
+    repo_dir: Path, roots: set[str], run_id: str
+) -> list[str]:
+    files = []
+
+    def scan(directory: Path, prefix: str) -> None:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.name == ".git":
+                    continue
+                relative = f"{prefix}/{entry.name}"
+                if entry.is_dir(follow_symlinks=False):
+                    scan(Path(entry.path), relative)
+                elif entry.is_file(follow_symlinks=False) or entry.is_symlink():
+                    files.append(relative)
+
+    try:
+        for root in sorted(roots):
+            path = repo_dir / root
+            if path.is_dir() and not path.is_symlink():
+                scan(path, root)
+            elif path.is_file() or path.is_symlink():
+                files.append(root)
+    except OSError as exc:
+        raise AgentsCompareError(
+            "changed_files_failed",
+            f"无法读取嵌套仓库中的候选文件：{exc}",
+            {"run_id": run_id, "stderr": str(exc)[-4000:]},
+        ) from exc
+    return sorted(files)
+
+
+def _ignored_paths(
+    metadata: Path,
+    env: dict[str, str],
+    repo_dir: Path,
+    paths: list[str],
+    run_id: str,
+) -> set[str]:
+    if not paths:
+        return set()
+    result = _run_git(
+        env,
+        f"--git-dir={metadata}",
+        f"--work-tree={repo_dir}",
+        "check-ignore",
+        "--no-index",
+        "-z",
+        "--stdin",
+        input=b"\0".join(os.fsencode(path) for path in paths) + b"\0",
+    )
+    if result.returncode not in (0, 1):
+        raise AgentsCompareError(
+            "changed_files_failed",
+            "无法判断嵌套仓库文件是否被忽略："
+            f"{result.stderr.decode(errors='replace').strip()}",
+            {"run_id": run_id, "stderr": result.stderr.decode(errors="replace")[-4000:]},
+        )
+    return {os.fsdecode(path) for path in result.stdout.split(b"\0") if path}
+
+
+def _add_worktree_file(
+    metadata: Path, env: dict[str, str], repo_dir: Path, relative: str, run_id: str
+) -> None:
+    path = repo_dir / relative
+    try:
+        mode = path.lstat().st_mode
+        if stat.S_ISLNK(mode):
+            content = os.fsencode(os.readlink(path))
+            git_mode = "120000"
+        elif stat.S_ISREG(mode):
+            content = path.read_bytes()
+            git_mode = "100755" if mode & 0o111 else "100644"
+        else:
+            return
+    except OSError as exc:
+        raise AgentsCompareError(
+            "changed_files_failed",
+            f"无法读取嵌套仓库候选文件 {relative}：{exc}",
+            {"run_id": run_id, "stderr": str(exc)[-4000:]},
+        ) from exc
+    object_id = _checked_git(
+        run_id,
+        env,
+        f"无法写入嵌套仓库候选文件 {relative}",
+        f"--git-dir={metadata}",
+        "hash-object",
+        "-w",
+        "--no-filters",
+        "--stdin",
+        input=content,
+    ).stdout.decode("ascii").strip()
+    _checked_git(
+        run_id,
+        env,
+        f"无法把嵌套仓库文件加入候选索引 {relative}",
+        f"--git-dir={metadata}",
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        git_mode,
+        object_id,
+        relative,
+    )
+
+
+def _add_worktree_to_index(
+    metadata: Path, env: dict[str, str], sandbox: Sandbox, run_id: str
+) -> None:
+    git_dir = f"--git-dir={metadata}"
+    index_entries = _index_entries(metadata, env, run_id)
+    nested_roots = _nested_repository_paths(sandbox.repo_dir, run_id)
+    nested_roots.update(path for path, mode in index_entries.items() if mode == "160000")
+    nested_roots = _top_level_paths(nested_roots)
+    nested_files = _nested_worktree_files(sandbox.repo_dir, nested_roots, run_id)
+    ignored = _ignored_paths(metadata, env, sandbox.repo_dir, nested_files, run_id)
+
+    for path in index_entries:
+        if any(path == root or path.startswith(f"{root}/") for root in nested_roots):
+            _checked_git(
+                run_id,
+                env,
+                "无法从候选索引移除嵌套仓库条目",
+                git_dir,
+                "update-index",
+                "--force-remove",
+                "--",
+                path,
+            )
+    pathspecs = [f":(exclude,top,literal){root}" for root in sorted(nested_roots)]
+    _checked_git(
+        run_id,
+        env,
+        "无法把沙箱工作树加入候选索引",
+        git_dir,
+        f"--work-tree={sandbox.repo_dir}",
+        "add",
+        "-A",
+        "--",
+        *pathspecs,
+    )
+    for path in nested_files:
+        if path not in index_entries and path in ignored:
+            continue
+        _add_worktree_file(metadata, env, sandbox.repo_dir, path, run_id)
+
+
 def _create_commit(
     metadata: Path,
     env: dict[str, str],
@@ -331,8 +597,14 @@ def _create_commit(
 
 
 def _update_branch(
-    metadata: Path, env: dict[str, str], run_id: str, branch: str, commit: str
+    metadata: Path,
+    env: dict[str, str],
+    source: Path,
+    run_id: str,
+    branch: str,
+    commit: str,
 ) -> None:
+    _validate_candidate_ref_path(source, branch, run_id)
     ref = f"refs/heads/{branch}"
     existing = _run_git(env, f"--git-dir={metadata}", "rev-parse", "--verify", ref)
     if existing.returncode == 0:
@@ -361,14 +633,13 @@ def collect_candidate(
     git_config = _audit_git_config(sandbox, run_id)
     env = _git_env()
     with tempfile.TemporaryDirectory(prefix="agentscompare-candidate-") as temporary:
-        metadata = _prepare_git_metadata(sandbox, Path(temporary), run_id)
+        metadata = _prepare_git_metadata(sandbox, Path(temporary), run_id, branch)
         agent_head = _agent_head(metadata, env)
         (metadata / "HEAD").write_text(f"{sandbox.base_commit}\n", encoding="ascii")
         agent_commits = _agent_commits(
             metadata, env, run_id, sandbox.base_commit, agent_head
         )
         git_dir = f"--git-dir={metadata}"
-        work_tree = f"--work-tree={sandbox.repo_dir}"
         _checked_git(
             run_id,
             env,
@@ -377,15 +648,7 @@ def collect_candidate(
             "read-tree",
             agent_head or sandbox.base_commit,
         )
-        _checked_git(
-            run_id,
-            env,
-            "无法把沙箱工作树加入候选索引",
-            git_dir,
-            work_tree,
-            "add",
-            "-A",
-        )
+        _add_worktree_to_index(metadata, env, sandbox, run_id)
         tree = _checked_git(
             run_id, env, "无法写出候选树", git_dir, "write-tree"
         ).stdout.decode("ascii").strip()
@@ -398,8 +661,12 @@ def collect_candidate(
             f"{sandbox.base_commit}^{{tree}}",
         ).stdout.decode("ascii").strip()
         has_changes = tree != base_tree
+        diff_work_tree = Path(temporary) / "diff-work-tree"
+        diff_work_tree.mkdir()
+        diff_work_tree_arg = f"--work-tree={diff_work_tree}"
         diff_args = (
             git_dir,
+            diff_work_tree_arg,
             "diff",
             "--binary",
             "--full-index",
@@ -411,7 +678,9 @@ def collect_candidate(
             tree,
         )
         patch = (
-            _checked_git(run_id, env, "无法生成候选补丁", *diff_args).stdout
+            _checked_git(
+                run_id, env, "无法生成候选补丁", *diff_args, cwd=diff_work_tree
+            ).stdout
             if has_changes
             else b""
         )
@@ -420,30 +689,36 @@ def collect_candidate(
             env,
             "无法生成候选文件清单",
             git_dir,
+            diff_work_tree_arg,
             "diff",
             "--raw",
             "-z",
             "--no-renames",
             sandbox.base_commit,
             tree,
+            cwd=diff_work_tree,
         ).stdout
         numstat = _checked_git(
             run_id,
             env,
             "无法识别候选二进制文件",
             git_dir,
+            diff_work_tree_arg,
             "diff",
             "--numstat",
             "-z",
             "--no-renames",
             sandbox.base_commit,
             tree,
+            cwd=diff_work_tree,
         ).stdout
         files = _changed_files(raw, numstat, run_id)
         commit = None
         if has_changes:
             commit = _create_commit(metadata, env, sandbox, tree, task_id, run_id)
-            _update_branch(metadata, env, run_id, branch, commit)
+            _update_branch(
+                metadata, env, sandbox.repo_dir / ".git", run_id, branch, commit
+            )
 
     return CandidateSnapshot(
         base_commit=sandbox.base_commit,
