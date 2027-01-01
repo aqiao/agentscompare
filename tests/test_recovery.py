@@ -454,7 +454,8 @@ def test_recovery_marks_lost_agent_failed_and_collects(context, counting_factory
                 encoding="utf-8"
             )
         )
-        assert {"path": "partial.txt", "status": "??"} in changed["files"]
+        files = {item["path"]: item for item in changed["files"]}
+        assert files["partial.txt"]["status"] == "A"
         assert len(counting_factory.adapters) == 1
         assert counting_factory.adapters[0].start_calls == 0
     finally:

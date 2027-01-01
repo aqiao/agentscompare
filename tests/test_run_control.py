@@ -210,6 +210,7 @@ def test_timeout_collects_logs_changes_and_releases_lease(context):
             "stderr.log",
             "process.json",
             "exit.json",
+            "patch.diff",
             "changed-files.json",
         )
     }
@@ -221,7 +222,15 @@ def test_timeout_collects_logs_changes_and_releases_lease(context):
     changed_path = context.runtime_dir / "runs" / RUN_ID / "changed-files.json"
     changed = json.loads(changed_path.read_text(encoding="utf-8"))
     assert changed["base_commit"] == run.base_commit
-    assert {"path": "partial.txt", "status": "??"} in changed["files"]
+    assert {
+        "path": "partial.txt",
+        "status": "A",
+        "old_mode": None,
+        "new_mode": "100644",
+        "binary": False,
+    } in changed["files"]
+    assert outcome.candidate.patch_ref == f"runs/{RUN_ID}/patch.diff"
+    assert run.branch_name == changed["candidate_branch"]
     sandbox_path = Path(run.sandbox_path)
     assert (sandbox_path / "repo" / "partial.txt").read_text(encoding="utf-8") == "partial\n"
     control_dir = sandbox_path / "adapter"
@@ -458,8 +467,9 @@ def test_collection_ignores_malicious_repo_git_config(context, tmp_path, monkeyp
             encoding="utf-8"
         )
     )
-    assert {"path": ".gitattributes", "status": "??"} in changed["files"]
-    assert {"path": "tracked.txt", "status": "M"} in changed["files"]
+    files = {item["path"]: item for item in changed["files"]}
+    assert files[".gitattributes"]["status"] == "A"
+    assert files["tracked.txt"]["status"] == "M"
 
 
 @pytest.mark.plan("A-10-AC2")
@@ -696,10 +706,10 @@ def test_collection_failure_still_marks_timeout_and_releases_lease(context):
 
 @pytest.mark.plan("A-10-AC1")
 def test_start_failure_collection_error_still_marks_failed(context, monkeypatch):
-    def fail_changed_files(prepared):
+    def fail_candidate(sandbox, *, requirement_id, task_id, run_id):
         raise AgentsCompareError("changed_files_failed", "test collection failure")
 
-    monkeypatch.setattr("agentscompare.run_control._git_changed_files", fail_changed_files)
+    monkeypatch.setattr("agentscompare.run_control.candidate.collect_candidate", fail_candidate)
 
     with pytest.raises(AgentsCompareError) as error:
         execute(context, FakeAdapter("start_failure"))
@@ -915,8 +925,9 @@ def test_collection_compares_agent_commits_with_original_base(context):
         )
     )
     assert changed["base_commit"] == run.base_commit
-    assert {"path": "committed.txt", "status": "A"} in changed["files"]
-    assert {"path": "tracked.txt", "status": "M"} in changed["files"]
+    files = {item["path"]: item for item in changed["files"]}
+    assert files["committed.txt"]["status"] == "A"
+    assert files["tracked.txt"]["status"] == "M"
 
 
 @pytest.mark.plan("A-10-AC1")
@@ -939,8 +950,9 @@ def test_collection_ignores_global_excludes_but_honors_sandbox_gitignore(
             encoding="utf-8"
         )
     )
-    assert {"path": "new.log", "status": "??"} in changed["files"]
-    assert "ignored.txt" not in {item["path"] for item in changed["files"]}
+    files = {item["path"]: item for item in changed["files"]}
+    assert files["new.log"]["status"] == "A"
+    assert "ignored.txt" not in files
 
 
 @pytest.mark.plan("A-10-AC1")
@@ -1049,7 +1061,8 @@ def test_collection_ignores_agent_assume_unchanged_index_flags(context):
             encoding="utf-8"
         )
     )
-    assert {"path": "tracked.txt", "status": "M"} in changed["files"]
+    files = {item["path"]: item for item in changed["files"]}
+    assert files["tracked.txt"]["status"] == "M"
 
 
 @pytest.mark.plan("A-10-AC1")
