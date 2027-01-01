@@ -39,7 +39,22 @@ git clone --quiet <SANDBOX>/sample-duration <SANDBOX>/sandbox
 git -C <SANDBOX>/sandbox rev-parse HEAD
 ```
 
-最小 agent 文件只声明 `Read`、`Write`，`subagents: []`；技能目录为空。第 1 次探查在 `<SANDBOX>/sandbox` 中执行，完整命令为：
+最小 agent 文件只声明 `Read`、`Write`，`subagents: []`；技能目录为空。脱敏后的 `<SANDBOX>/agent.md` 全文如下，内容无需脱敏替换：
+
+```yaml
+---
+name: a11-probe
+description: Minimal agent for the A-11 behavior probe
+tools:
+  - Read
+  - Write
+subagents: []
+---
+
+Follow the user's small file-writing request exactly. Use the Write tool once, then report the relative path and file contents. Do not use any other tool.
+```
+
+第 1 次探查在 `<SANDBOX>/sandbox` 中执行，完整命令为：
 
 ```bash
 KIMI_DISABLE_TELEMETRY=1 KIMI_CODE_NO_AUTO_UPDATE=1 KIMI_CODE_BUILTIN_PRODUCT_SKILLS=0 kimi -m kimi-code/k3.2-flash -p '在当前仓库根目录新建文件 A11_PROBE.txt，内容严格为两行：第一行 A-11，第二行 write-file-ok。不要修改其他文件，不要运行测试。' --output-format stream-json --agent-file <SANDBOX>/agent.md --skills-dir <SANDBOX>/empty-skills > <SANDBOX>/raw/stream-json-write-file.jsonl 2> <SANDBOX>/raw/stderr-write-file.log
@@ -210,11 +225,13 @@ kimi -m <固定模型> -p <prompt> --output-format stream-json
 ## 9. A-12 可直接使用的干净会话检查方法
 
 1. 为每次 Run 创建独立 `KIMI_CODE_HOME`，以安全方式提供登录状态；使用新沙箱、新会话、固定模型、受控 `--agent-file` 和空/受控 `--skills-dir`，不恢复旧会话。
-2. Run 结束后定位该次 `agents/main/wire.jsonl`；有子 Agent 时同时检查其他 `agents/*/wire.jsonl`。
-3. 断言 `profile.bind.activeToolNames` 和 `tools.settled` 不含 `mcp__`，并符合 agent 工具 allowlist；检查后续工具变化事件，防止只验证启动快照。
-4. 断言 `plugin.session_start.content` 为 `null`，`profile.bind.systemPrompt` 不含用户技能、插件指令或标记文本；需要默认 prompt 时，检查 `${skills}`、`${plugin_sections}` 展开后的实际内容，而不只检查 agent 文件模板。
-5. 检查 `changeNotifier.snapshot.agentsMdFiles` 和项目 `.kimi-code/mcp.json`，确认没有意外全局指令或项目 MCP；审计工具调用参数中的沙箱外路径。
-6. 增加正向控制：在一次性用户数据根中放置带唯一标记的技能、插件和 MCP，先证明未隔离运行能看到标记，再证明隔离运行的 prompt、工具列表和调用记录均无标记。仅检查“当前机器本来就没有这些资源”不足以证明屏蔽能力。
+2. Run 结束后定位该次 `agents/main/wire.jsonl`；有子 Agent 时同时检查其他 `agents/*/wire.jsonl`。以下检查覆盖每个相关文件，并按文件中的记录顺序处理。
+3. 从 `profile.bind.activeToolNames` 取得 agent 工具 allowlist，并断言它与受控 agent 文件一致。对启动时的 `tools.settled` 以及每次 `llm.tools_snapshot`，断言实际工具名属于 `allowlist ∪ {select_tools}` 且不含 `mcp__`。`select_tools` 是运行时自带的按需加载器，不属于 agent allowlist，必须单独列为允许项；本次 `Read`、`Write` 样本因此应通过，不能把它误判为污染。
+4. 将 `tool_select.initialized` 作为按需工具目录单独审计，记录每个工具的 `name`、`source`、`origin`，断言没有 `mcp__` 工具或正向控制使用的唯一标记。该目录可含尚未加载的内置工具，不能直接要求整个目录符合 agent allowlist；是否可加载由后续公告决定。
+5. 按 wire 顺序扫描**全部** `context.append_message`，尤其是 `message.origin.kind == "injection"` 的消息，从消息文本中提取 `<tools_added>`/`<tools_removed>` 公告。以空集合开始，按公告顺序依次加入和移除工具名，折叠出每个时点及最终的按需可加载集合；断言这些公告和集合都不含 `mcp__` 工具、唯一标记或 allowlist 外工具。这样即使 MCP 工具只被延迟公告、从未调用，也会被发现。本次样本只有日期和权限模式注入，没有这两个公告，**公告的具体记录格式和折叠解析器尚未实测**；A-12 必须用第 8 步的正向控制先取得带公告的样本，再固定解析和断言，不能以本次空结果代替验证。
+6. 断言 `plugin.session_start.content` 为 `null`。同时扫描 `profile.bind.systemPrompt` 和所有 `context.append_message`（不限于 injection），确认没有用户技能清单、`SKILL.md`/`<skill-loaded>` 内容、插件 section 或唯一标记；需要默认 prompt 时，检查 `${skills}`、`${plugin_sections}` 展开后的实际内容，而不只检查 agent 文件模板。
+7. 检查 `changeNotifier.snapshot.agentsMdFiles` 和项目 `.kimi-code/mcp.json`，确认没有意外全局指令或项目 MCP；审计工具调用参数中的沙箱外路径。
+8. 增加正向控制：准备带唯一标记技能、插件和 MCP 的 `marker-home`，以及干净的 `empty-home`。对照 Run 使用 `marker-home` 并允许相应资源加载，先证明 prompt/注入消息、按需工具目录、`<tools_added>`/`<tools_removed>` 公告或调用记录确实能看到标记，并借此确认公告格式和折叠规则；隔离 Run 改用 `empty-home`、受控 agent 文件和空/受控技能目录，再断言上述所有通道均无标记、`mcp__` 或 allowlist 外工具。技能、插件和 MCP 分别做对照，避免某一个参数掩盖其他通道。仅检查“当前机器本来就没有这些资源”不足以证明屏蔽能力。
 
 ## 10. 样本和自查
 

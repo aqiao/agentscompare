@@ -16,6 +16,21 @@ KIMI_DISABLE_TELEMETRY=1 KIMI_CODE_NO_AUTO_UPDATE=1 KIMI_CODE_BUILTIN_PRODUCT_SK
 
 本次 `stderr-write-file.log` 为 0 字节，未纳入样本。未使用 `--yolo` 或 `--auto`。
 
+复现命令所用的 `<SANDBOX>/agent.md` 全文如下；`<SANDBOX>/empty-skills` 是空目录：
+
+```yaml
+---
+name: a11-probe
+description: Minimal agent for the A-11 behavior probe
+tools:
+  - Read
+  - Write
+subagents: []
+---
+
+Follow the user's small file-writing request exactly. Use the Write tool once, then report the relative path and file contents. Do not use any other tool.
+```
+
 ## 脱敏规则
 
 只替换字符串值，逐行保留原始 JSON 结构、行顺序和数值；所有非空行均重新通过 JSON 解析，usage 数值逐项比对一致。
