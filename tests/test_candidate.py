@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from agentscompare import candidate as candidate_module
 from agentscompare.candidate import (
     candidate_branch_name,
     collect_candidate,
@@ -725,3 +726,39 @@ def test_candidate_branch_validation_and_missing_git(monkeypatch, tmp_path):
     with pytest.raises(AgentsCompareError) as error:
         candidate_branch_name("REQ", "TASK", "RUN")
     assert error.value.code == "git_not_found"
+
+def test_unchanged_files_are_not_restored_in_separate_git_processes(sandbox, monkeypatch):
+    (sandbox.repo_dir / "tracked.txt").write_text("one changed file\n", encoding="utf-8")
+    checkout_inputs = []
+    original_run_git = candidate_module._run_git
+
+    def record_checkout(env, *args, **kwargs):
+        if "checkout-index" in args:
+            checkout_inputs.append(kwargs["input"])
+        return original_run_git(env, *args, **kwargs)
+
+    monkeypatch.setattr(candidate_module, "_run_git", record_checkout)
+
+    snapshot = collect(sandbox)
+
+    assert [file.path for file in snapshot.files] == ["tracked.txt"]
+    assert len(checkout_inputs) == 2
+    for input_bytes in checkout_inputs:
+        assert b"tracked.txt\0" in input_bytes
+        assert b"binary.bin" not in input_bytes
+        assert b"deleted.txt" not in input_bytes
+        assert b"script.sh" not in input_bytes
+        assert b"tracked.tmp" not in input_bytes
+
+
+def test_only_owner_execute_bit_makes_new_file_executable(sandbox):
+    path = sandbox.repo_dir / "group-executable.sh"
+    path.write_text("#!/bin/sh\n", encoding="utf-8")
+    path.chmod(0o654)
+
+    snapshot = collect(sandbox)
+
+    assert len(snapshot.files) == 1
+    assert snapshot.files[0].path == path.name
+    assert snapshot.files[0].new_mode == "100644"
+    assert git(sandbox.repo_dir, "ls-tree", snapshot.tree, path.name).startswith("100644 blob ")

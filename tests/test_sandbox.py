@@ -606,3 +606,15 @@ def test_metadata_records_frozen_fields(repo_history, sandbox_root):
     )
     assert git(sandbox.repo_dir, "branch", "-a").splitlines() == ["* release"]
     assert os.environ["AGENTSCOMPARE_SANDBOX_ROOT"] == str(sandbox_root)
+
+def test_global_smudge_filters_are_honored_during_checkout(repo_history, sandbox_root):
+    (repo_history.path / ".gitattributes").write_text("tracked.txt filter=host\n", encoding="utf-8")
+    git(repo_history.path, "add", ".gitattributes")
+    git(repo_history.path, "commit", "-m", "host filter attributes")
+    base = git(repo_history.path, "rev-parse", "HEAD")
+    git(repo_history.path, "config", "--global", "filter.host.smudge", "sed s/baseline/smudged/")
+    git(repo_history.path, "config", "--global", "filter.host.clean", "cat")
+
+    sandbox = create_sandbox(repo_history.path, base)
+
+    assert (sandbox.repo_dir / "tracked.txt").read_text(encoding="utf-8") == "smudged\n"

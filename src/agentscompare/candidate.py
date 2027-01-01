@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import stat
 import subprocess
@@ -621,7 +622,7 @@ def _add_worktree_file(
             git_mode = "120000"
         elif stat.S_ISREG(mode):
             content = path.read_bytes()
-            git_mode = "100755" if mode & 0o111 else "100644"
+            git_mode = "100755" if mode & stat.S_IXUSR else "100644"
         else:
             return
     except OSError as exc:
@@ -655,26 +656,61 @@ def _add_worktree_file(
     )
 
 
-def _checkout_blob(
+def _blob_id(content: bytes) -> str:
+    header = f"blob {len(content)}\0".encode("ascii")
+    return hashlib.sha1(header + content).hexdigest()
+
+
+def _checkout_filtered_files(
     metadata: Path,
     env: dict[str, str],
     repo_dir: Path,
-    relative: str,
-    object_id: str,
+    original_tree: str,
+    current_tree: str,
+    paths: list[str],
     run_id: str,
-) -> bytes:
-    return _checked_git(
-        run_id,
-        env,
-        f"无法按仓库属性还原候选文件 {relative}",
-        f"--git-dir={metadata}",
-        f"--work-tree={repo_dir}",
-        "cat-file",
-        "--filters",
-        f"--path={relative}",
-        object_id,
-        cwd=repo_dir,
-    ).stdout
+) -> dict[tuple[str, str], bytes]:
+    if not paths:
+        return {}
+    contents = {}
+    with tempfile.TemporaryDirectory(prefix="agentscompare-filters-") as temporary:
+        root = Path(temporary)
+        for label, tree in (("original", original_tree), ("current", current_tree)):
+            checkout = root / label
+            checkout.mkdir()
+            checkout_env = env.copy()
+            checkout_env["GIT_INDEX_FILE"] = str(root / f"{label}-index")
+            _checked_git(
+                run_id,
+                checkout_env,
+                "无法建立属性还原索引",
+                f"--git-dir={metadata}",
+                "read-tree",
+                tree,
+            )
+            _checked_git(
+                run_id,
+                checkout_env,
+                "无法按仓库属性批量还原候选文件",
+                f"--git-dir={metadata}",
+                f"--work-tree={repo_dir}",
+                "checkout-index",
+                f"--prefix={checkout}/",
+                "-z",
+                "--stdin",
+                input=b"\0".join(os.fsencode(path) for path in paths) + b"\0",
+                cwd=repo_dir,
+            )
+            for relative in paths:
+                try:
+                    contents[(tree, relative)] = (checkout / relative).read_bytes()
+                except OSError as exc:
+                    raise AgentsCompareError(
+                        "changed_files_failed",
+                        f"无法读取属性还原后的候选文件 {relative}：{exc}",
+                        {"run_id": run_id, "stderr": str(exc)[-4000:]},
+                    ) from exc
+    return contents
 
 
 def _preserve_worktree_content(
@@ -682,10 +718,13 @@ def _preserve_worktree_content(
     env: dict[str, str],
     repo_dir: Path,
     original_entries: dict[str, tuple[str, str]],
+    original_tree: str,
+    current_tree: str,
     run_id: str,
 ) -> None:
     current_entries = _index_entries(metadata, env, run_id)
     regular_modes = {"100644", "100755"}
+    worktree_contents = {}
     for relative, (mode, object_id) in current_entries.items():
         if mode not in regular_modes:
             continue
@@ -693,9 +732,8 @@ def _preserve_worktree_content(
         if original is None or original[0] not in regular_modes:
             _add_worktree_file(metadata, env, repo_dir, relative, run_id)
             continue
-        path = repo_dir / relative
         try:
-            content = path.read_bytes()
+            content = (repo_dir / relative).read_bytes()
         except OSError as exc:
             raise AgentsCompareError(
                 "changed_files_failed",
@@ -703,9 +741,23 @@ def _preserve_worktree_content(
                 {"run_id": run_id, "stderr": str(exc)[-4000:]},
             ) from exc
         original_id = original[1]
-        if content == _checkout_blob(
-            metadata, env, repo_dir, relative, original_id, run_id
-        ):
+        if object_id == original_id and _blob_id(content) == original_id:
+            continue
+        worktree_contents[relative] = content
+
+    filtered = _checkout_filtered_files(
+        metadata,
+        env,
+        repo_dir,
+        original_tree,
+        current_tree,
+        sorted(worktree_contents),
+        run_id,
+    )
+    for relative, content in worktree_contents.items():
+        mode, object_id = current_entries[relative]
+        original_id = original_entries[relative][1]
+        if content == filtered[(original_tree, relative)]:
             if object_id != original_id:
                 _checked_git(
                     run_id,
@@ -720,7 +772,7 @@ def _preserve_worktree_content(
                     relative,
                 )
             continue
-        if content != _checkout_blob(metadata, env, repo_dir, relative, object_id, run_id):
+        if content != filtered[(current_tree, relative)]:
             _add_worktree_file(metadata, env, repo_dir, relative, run_id)
 
 
@@ -729,6 +781,9 @@ def _add_worktree_to_index(
 ) -> None:
     git_dir = f"--git-dir={metadata}"
     index_entries = _index_entries(metadata, env, run_id)
+    original_tree = _checked_git(
+        run_id, env, "无法写出属性还原原始树", git_dir, "write-tree"
+    ).stdout.decode("ascii").strip()
     current_gitlinks = {
         path for path, (mode, _object_id) in index_entries.items() if mode == "160000"
     }
@@ -819,7 +874,18 @@ def _add_worktree_to_index(
         *pathspecs,
         cwd=sandbox.repo_dir,
     )
-    _preserve_worktree_content(metadata, env, sandbox.repo_dir, index_entries, run_id)
+    current_tree = _checked_git(
+        run_id, env, "无法写出属性还原候选树", git_dir, "write-tree"
+    ).stdout.decode("ascii").strip()
+    _preserve_worktree_content(
+        metadata,
+        env,
+        sandbox.repo_dir,
+        index_entries,
+        original_tree,
+        current_tree,
+        run_id,
+    )
     for path in nested_files:
         if path not in index_entries and path in ignored:
             continue
