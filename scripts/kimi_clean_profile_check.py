@@ -241,7 +241,17 @@ def _redact(value: Any, roots: tuple[Path, ...]) -> Any:
     if isinstance(value, list):
         return [_redact(item, roots) for item in value]
     if isinstance(value, dict):
-        return {key: _redact(item, roots) for key, item in value.items()}
+        redacted = {}
+        for key, item in value.items():
+            if isinstance(key, str) and re.fullmatch(
+                r"(?i)(?:user[_-]?id|account(?:[_-]?(?:id|name))?|user[_-]?name|"
+                r"device[_-]?id|phone|mobile)",
+                key,
+            ):
+                redacted[key] = "<REDACTED_ACCOUNT>"
+            else:
+                redacted[key] = _redact(item, roots)
+        return redacted
     if not isinstance(value, str):
         return value
     text = value
@@ -250,7 +260,35 @@ def _redact(value: Any, roots: tuple[Path, ...]) -> Any:
     text = text.replace(str(Path.home()), "<HOME>")
     text = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "<REDACTED_EMAIL>", text)
     text = re.sub(r"(?i)bearer\s+[A-Za-z0-9._~+/-]+=?", "Bearer <REDACTED_KEY>", text)
+    text = re.sub(
+        r"(?i)\b(cookie|set-cookie)(\s*:\s*)[^\r\n]+",
+        lambda match: f"{match.group(1)}{match.group(2)}<REDACTED_KEY>",
+        text,
+    )
+    text = re.sub(
+        r"\beyJ[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b",
+        "<REDACTED_KEY>",
+        text,
+    )
     text = re.sub(r"\b(?:sk|key|token)-[A-Za-z0-9_-]{12,}\b", "<REDACTED_KEY>", text)
+    text = re.sub(
+        r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token)(\s*[:=]\s*)"
+        r"(?:\"[^\"\r\n]+\"|'[^'\r\n]+'|[^\s,;]+)",
+        lambda match: f"{match.group(1)}{match.group(2)}<REDACTED_KEY>",
+        text,
+    )
+    text = re.sub(
+        r"(?i)\b(user[_-]?id|account(?:[_-]?(?:id|name))?|user[_-]?name|"
+        r"device[_-]?id|phone|mobile)(\s*[:=]\s*)"
+        r"(?:\"[^\"\r\n]+\"|'[^'\r\n]+'|[^\s,;]+)",
+        lambda match: f"{match.group(1)}{match.group(2)}<REDACTED_ACCOUNT>",
+        text,
+    )
+    text = re.sub(
+        r"(?<!\d)(?:\+?86[- ]?)?1[3-9]\d{9}(?!\d)",
+        "<REDACTED_ACCOUNT>",
+        text,
+    )
     text = re.sub(
         r"\b[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b",
         "00000000-0000-4000-8000-000000000001",
@@ -460,7 +498,8 @@ def main() -> int:
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return 0 if summary["ok"] else 1
     except (AgentsCompareError, OSError, subprocess.SubprocessError) as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        error = _redact(str(exc), (workspace_root(), Path.home()))
+        print(json.dumps({"ok": False, "error": error}, ensure_ascii=False))
         return 1
 
 

@@ -1,4 +1,5 @@
 import json
+import runpy
 import shutil
 from pathlib import Path
 
@@ -11,6 +12,9 @@ pytestmark = pytest.mark.plan("A-12-AC2")
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "kimi"
 AUDIT_FIXTURES = FIXTURES / "audit"
 ALLOWLIST = ("Read", "Write")
+_redact = runpy.run_path(
+    str(Path(__file__).resolve().parents[1] / "scripts" / "kimi_clean_profile_check.py")
+)["_redact"]
 
 
 def audit_fixture(tmp_path, fixture_name, **kwargs):
@@ -19,6 +23,49 @@ def audit_fixture(tmp_path, fixture_name, **kwargs):
     wire.parent.mkdir(parents=True)
     shutil.copyfile(AUDIT_FIXTURES / fixture_name, wire)
     return audit_kimi_session(session_dir, allowlist=ALLOWLIST, **kwargs)
+
+
+def evidence_records():
+    return [
+        {
+            "type": "profile.bind",
+            "agentId": "main",
+            "activeToolNames": ["Read", "Write"],
+            "systemPrompt": "synthetic audit evidence",
+        },
+        {"type": "plugin.session_start", "agentId": "main", "content": None},
+        {
+            "type": "tools.settled",
+            "agentId": "main",
+            "tools": [{"name": "Read"}, {"name": "Write"}],
+        },
+    ]
+
+
+def audit_records(tmp_path, records, **kwargs):
+    session_dir = tmp_path / "session"
+    wire = session_dir / "agents" / "main" / "wire.jsonl"
+    wire.parent.mkdir(parents=True)
+    wire.write_text(
+        "".join(json.dumps(record, ensure_ascii=False) + "\n" for record in records),
+        encoding="utf-8",
+    )
+    return audit_kimi_session(session_dir, allowlist=ALLOWLIST, **kwargs)
+
+
+def announcement_record(text, *, meta=None):
+    content = {"type": "text", "text": text}
+    if meta is not None:
+        content["meta"] = meta
+    return {
+        "type": "context.append_message",
+        "agentId": "main",
+        "message": {
+            "role": "user",
+            "content": [content],
+            "origin": {"kind": "injection", "variant": "loadable-tools"},
+        },
+    }
 
 
 def test_recorded_clean_session_allows_runtime_select_tools(tmp_path):
@@ -128,5 +175,214 @@ def test_audit_covers_every_agent_wire(tmp_path):
     assert result.clean is False
     assert result.files_checked == ("agents/main/wire.jsonl", "agents/worker/wire.jsonl")
     assert [(violation.file, violation.check) for violation in result.violations] == [
-        ("agents/worker/wire.jsonl", "plugin_injected")
+        ("agents/worker/wire.jsonl", "plugin_injected"),
+        ("agents/worker/wire.jsonl", "profile_tools_mismatch"),
+        ("agents/worker/wire.jsonl", "tool_not_allowed"),
     ]
+
+
+def test_empty_wire_is_rejected(tmp_path):
+    session_dir = tmp_path / "session"
+    wire = session_dir / "agents" / "main" / "wire.jsonl"
+    wire.parent.mkdir(parents=True)
+    wire.write_text("\n", encoding="utf-8")
+
+    result = audit_kimi_session(session_dir, allowlist=ALLOWLIST)
+
+    assert result.clean is False
+    assert {violation.check for violation in result.violations} == {
+        "wire_unparsable",
+        "profile_tools_mismatch",
+        "tool_not_allowed",
+        "plugin_injected",
+    }
+
+
+def test_metadata_only_wire_lacks_required_evidence(tmp_path):
+    result = audit_records(tmp_path, [{"type": "metadata", "protocol_version": "1.5"}])
+
+    assert result.clean is False
+    assert [(violation.check, violation.line) for violation in result.violations] == [
+        ("profile_tools_mismatch", 1),
+        ("tool_not_allowed", 1),
+        ("plugin_injected", 1),
+    ]
+
+
+def test_truncated_wire_is_rejected(tmp_path):
+    session_dir = tmp_path / "session"
+    wire = session_dir / "agents" / "main" / "wire.jsonl"
+    wire.parent.mkdir(parents=True)
+    recorded = (FIXTURES / "2.11.1" / "session-write-file.jsonl").read_text(encoding="utf-8")
+    wire.write_text(recorded[:-20], encoding="utf-8")
+
+    result = audit_kimi_session(session_dir, allowlist=ALLOWLIST)
+
+    assert result.clean is False
+    assert "wire_unparsable" in {violation.check for violation in result.violations}
+
+
+def test_missing_main_wire_is_rejected_when_only_subagent_has_wire(tmp_path):
+    session_dir = tmp_path / "session"
+    worker_wire = session_dir / "agents" / "worker" / "wire.jsonl"
+    worker_wire.parent.mkdir(parents=True)
+    shutil.copyfile(FIXTURES / "2.11.1" / "session-write-file.jsonl", worker_wire)
+
+    result = audit_kimi_session(session_dir, allowlist=ALLOWLIST)
+
+    assert result.clean is False
+    assert (result.violations[0].file, result.violations[0].check) == (
+        "agents/main/wire.jsonl",
+        "wire_missing",
+    )
+    assert result.files_checked == ("agents/worker/wire.jsonl",)
+
+
+def test_agent_directory_without_wire_is_rejected(tmp_path):
+    session_dir = tmp_path / "session"
+    main_wire = session_dir / "agents" / "main" / "wire.jsonl"
+    main_wire.parent.mkdir(parents=True)
+    shutil.copyfile(FIXTURES / "2.11.1" / "session-write-file.jsonl", main_wire)
+    (session_dir / "agents" / "worker").mkdir()
+
+    result = audit_kimi_session(session_dir, allowlist=ALLOWLIST)
+
+    assert result.clean is False
+    assert [(violation.file, violation.check) for violation in result.violations] == [
+        ("agents/worker/wire.jsonl", "wire_missing")
+    ]
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"type": {"unexpected": "object"}},
+        {"type": "tools.settled", "tools": None},
+        {"type": "llm.tools_snapshot", "tools": 5},
+        {"type": "tool_select.initialized", "tools": None},
+        {"type": "tools.settled", "tools": "mcp__x"},
+        {"type": "tools.settled", "tools": ["mcp__x"]},
+        {"type": "tools.settled", "tools": [{"description": "missing name"}]},
+    ],
+)
+def test_structurally_invalid_records_are_unparsable(tmp_path, record):
+    result = audit_records(tmp_path, [record, *evidence_records()])
+
+    assert result.clean is False
+    assert "wire_unparsable" in {violation.check for violation in result.violations}
+
+
+def test_audit_continues_after_structurally_invalid_record(tmp_path):
+    result = audit_records(
+        tmp_path,
+        [
+            {"type": "tools.settled", "tools": None},
+            {"type": "llm.tools_snapshot", "tools": [{"name": "mcp__later"}]},
+            *evidence_records(),
+        ],
+    )
+
+    assert result.clean is False
+    assert {violation.check for violation in result.violations} >= {
+        "wire_unparsable",
+        "mcp_tool",
+    }
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "<tools_added>\nmcp__a__b (server a)\n</tools_added>",
+        "<tools_added>\nmcp__a__b: does ping\n</tools_added>",
+        "<tools_added>\nmcp__a/b\n</tools_added>",
+        "<tools_added>\nRead, mcp__a__b: does ping\n</tools_added>",
+        "<tools_added>\nmcp__a__b\n",
+        "<tools_added>mcp__a__b",
+        '<tools_added>\n{"tools": null}\n</tools_added>',
+    ],
+)
+def test_unrecognized_announcements_are_rejected(tmp_path, text):
+    result = audit_records(tmp_path, [announcement_record(text), *evidence_records()])
+
+    assert result.clean is False
+    assert "tools_announcement" in {violation.check for violation in result.violations}
+
+
+def test_loadable_tools_metadata_is_checked(tmp_path):
+    record = announcement_record(
+        "dynamic tools changed",
+        meta={"kind": "tool_lifecycle", "added": ["mcp__metadata_only"], "removed": []},
+    )
+
+    result = audit_records(tmp_path, [record, *evidence_records()])
+
+    assert result.clean is False
+    announcements = [
+        violation for violation in result.violations if violation.check == "tools_announcement"
+    ]
+    assert len(announcements) == 1
+    assert "meta.added" in announcements[0].detail
+    assert "mcp__metadata_only" in announcements[0].detail
+
+
+def test_tool_removal_before_addition_is_rejected(tmp_path):
+    result = audit_records(
+        tmp_path,
+        [announcement_record("<tools_removed>\nRead\n</tools_removed>"), *evidence_records()],
+    )
+
+    assert result.clean is False
+    announcements = [
+        violation for violation in result.violations if violation.check == "tools_announcement"
+    ]
+    assert len(announcements) == 1
+    assert "当前不可加载" in announcements[0].detail
+
+
+def test_folded_loadable_set_is_rechecked_on_later_announcement(tmp_path):
+    result = audit_records(
+        tmp_path,
+        [
+            announcement_record("<tools_added>\nmcp__retained\n</tools_added>"),
+            announcement_record("<tools_added>\nRead\n</tools_added>"),
+            *evidence_records(),
+        ],
+    )
+
+    assert result.clean is False
+    announcements = [
+        violation for violation in result.violations if violation.check == "tools_announcement"
+    ]
+    assert [violation.line for violation in announcements] == [1, 2]
+    assert "折叠后的可加载集合" in announcements[1].detail
+    assert "mcp__retained" in announcements[1].detail
+
+
+def test_redaction_covers_credentials_and_account_identifiers(tmp_path):
+    jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1Xzk5ODg3NyJ9.c2lnbmF0dXJl"
+    value = {
+        "text": (
+            f"{jwt}\nCookie: sid=abc123\nuser_id=u_998877\n"
+            "phone=13800138000\ndevice_id=device-123\naccount_name=alice\n"
+            "api_key=super-secret-value"
+        ),
+        "user_id": "u_998877",
+        "path": str(tmp_path / "output.jsonl"),
+    }
+
+    redacted = _redact(value, (tmp_path,))
+
+    assert redacted["user_id"] == "<REDACTED_ACCOUNT>"
+    assert redacted["path"] == "<SANDBOX>/output.jsonl"
+    for secret in (
+        jwt,
+        "abc123",
+        "u_998877",
+        "13800138000",
+        "device-123",
+        "alice",
+        "super-secret-value",
+    ):
+        assert secret not in redacted["text"]
+    assert "<REDACTED_KEY>" in redacted["text"]
+    assert "<REDACTED_ACCOUNT>" in redacted["text"]
