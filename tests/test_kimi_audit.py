@@ -12,9 +12,11 @@ pytestmark = pytest.mark.plan("A-12-AC2")
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "kimi"
 AUDIT_FIXTURES = FIXTURES / "audit"
 ALLOWLIST = ("Read", "Write")
-_redact = runpy.run_path(
+_check_script = runpy.run_path(
     str(Path(__file__).resolve().parents[1] / "scripts" / "kimi_clean_profile_check.py")
-)["_redact"]
+)
+_redact = _check_script["_redact"]
+_wire_records = _check_script["_wire_records"]
 
 
 def audit_fixture(tmp_path, fixture_name, **kwargs):
@@ -87,6 +89,119 @@ def test_recorded_clean_session_allows_runtime_select_tools(tmp_path):
     json.dumps(result.to_dict())
 
 
+@pytest.mark.parametrize("channel", ["system_prompt", "message"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        '<skill-loaded name="a">body</skill-loaded>',
+        '<kimi-skill-loaded name="a">body</kimi-skill-loaded>',
+        '<SKILL-LOADED data-kind="skill">body</SKILL-LOADED>',
+    ],
+)
+def test_skill_start_tags_with_attributes_are_rejected(tmp_path, channel, text):
+    records = evidence_records()
+    if channel == "system_prompt":
+        records[0] = {**records[0], "systemPrompt": text}
+    else:
+        records.append(
+            {
+                "type": "context.append_message",
+                "message": {"role": "user", "content": [{"type": "text", "text": text}]},
+            }
+        )
+
+    result = audit_records(tmp_path, records)
+
+    assert result.clean is False
+    assert "skill_injected" in {violation.check for violation in result.violations}
+
+
+@pytest.mark.parametrize("channel", ["system_prompt", "message"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "# Plugin Instructions\n\nContributed plugin text",
+        '<!-- From: plugin a12-clean-control -->\nContributed plugin text',
+        '<plugin_session_start plugin="a12-clean-control">text</plugin_session_start>',
+    ],
+)
+def test_plugin_sections_are_rejected_in_system_prompt_and_messages(
+    tmp_path, channel, text
+):
+    records = evidence_records()
+    if channel == "system_prompt":
+        records[0] = {**records[0], "systemPrompt": text}
+    else:
+        records.append(
+            {
+                "type": "context.append_message",
+                "message": {"role": "user", "content": [{"type": "text", "text": text}]},
+            }
+        )
+
+    result = audit_records(tmp_path, records)
+
+    assert result.clean is False
+    assert "plugin_injected" in {violation.check for violation in result.violations}
+
+
+def test_real_plugin_system_prompt_is_detected_without_session_start_content(tmp_path):
+    profile = json.loads(
+        (AUDIT_FIXTURES / "real-plugin-injection.jsonl").read_text(encoding="utf-8").split(
+            "\n"
+        )[0]
+    )
+
+    result = audit_records(tmp_path, [profile, *evidence_records()[1:]])
+
+    assert result.clean is False
+    plugin_violations = [
+        violation for violation in result.violations if violation.check == "plugin_injected"
+    ]
+    assert [(violation.line, violation.detail) for violation in plugin_violations] == [
+        (1, "profile.bind.systemPrompt 含插件 section")
+    ]
+
+
+@pytest.mark.parametrize("separator", ["\u2028", "\u2029", "\u0085"])
+def test_unicode_line_separators_inside_json_strings_are_not_wire_boundaries(
+    tmp_path, separator
+):
+    text = f"clean text before{separator}clean text after"
+    records = [
+        *evidence_records(),
+        {
+            "type": "context.append_message",
+            "message": {"role": "user", "content": [{"type": "text", "text": text}]},
+        },
+    ]
+
+    result = audit_records(tmp_path, records)
+
+    assert result.clean is True
+    session_dir = tmp_path / "session"
+    observed = list(_wire_records(session_dir))
+    assert len(observed) == len(records)
+    assert observed[-1][2]["message"]["content"][0]["text"] == text
+
+
+def test_crlf_wire_records_are_supported(tmp_path):
+    session_dir = tmp_path / "session"
+    wire = session_dir / "agents" / "main" / "wire.jsonl"
+    wire.parent.mkdir(parents=True)
+    wire.write_bytes(
+        b"\r\n".join(
+            json.dumps(record, ensure_ascii=False).encode("utf-8")
+            for record in evidence_records()
+        )
+        + b"\r\n"
+    )
+
+    result = audit_kimi_session(session_dir, allowlist=ALLOWLIST)
+
+    assert result.clean is True
+
+
 @pytest.mark.parametrize(
     ("fixture_name", "expected_check"),
     [
@@ -95,8 +210,10 @@ def test_recorded_clean_session_allows_runtime_select_tools(tmp_path):
         ("tool-not-allowed.jsonl", "tool_not_allowed"),
         ("tool-catalog-mcp.jsonl", "tool_catalog_mcp"),
         ("plugin-injected.jsonl", "plugin_injected"),
+        ("real-plugin-injection.jsonl", "plugin_injected"),
         ("skill-system-prompt.jsonl", "skill_injected"),
         ("skill-message.jsonl", "skill_injected"),
+        ("real-skill-injection.jsonl", "skill_injected"),
         ("tools-announcement.jsonl", "tools_announcement"),
         ("real-tools-announcements.jsonl", "tools_announcement"),
         ("agents-md.jsonl", "agents_md_present"),

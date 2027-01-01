@@ -47,6 +47,12 @@ _ANNOUNCEMENT_TAG_RE = re.compile(
     r"^[ \t]*</?tools_(?:added|removed)\b[^>]*>", re.IGNORECASE | re.MULTILINE
 )
 _TOOL_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.:-]*")
+_SKILL_CONTENT_RE = re.compile(r"SKILL\.md|<(?:kimi-)?skill-loaded\b", re.IGNORECASE)
+_PLUGIN_CONTENT_RE = re.compile(
+    r"^[ \t]*\# Plugin Instructions[ \t]*$|<!--[ \t]*From:[ \t]*plugin\b"
+    r"|<plugin_session_start\b",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 
 def _strings(value: Any) -> Iterable[str]:
@@ -205,7 +211,7 @@ def audit_kimi_session(
         saw_tools_snapshot = False
         saw_plugin_session_start = False
         try:
-            lines = wire_file.read_text(encoding="utf-8").splitlines()
+            lines = wire_file.read_text(encoding="utf-8").split("\n")
         except (OSError, UnicodeError) as exc:
             violate(relative, 1, "wire_unparsable", f"无法读取 wire：{exc}")
             continue
@@ -217,7 +223,7 @@ def audit_kimi_session(
             if not raw_line.strip():
                 continue
             try:
-                record = json.loads(raw_line)
+                record = json.loads(raw_line.removesuffix("\r"))
             except json.JSONDecodeError as exc:
                 violate(
                     relative,
@@ -260,12 +266,19 @@ def audit_kimi_session(
                             "profile.bind.activeToolNames 与受控 agent allowlist 不一致",
                         )
                 system_prompt = str(record.get("systemPrompt", ""))
-                if any(token in system_prompt for token in ("SKILL.md", "<skill-loaded>")):
+                if _SKILL_CONTENT_RE.search(system_prompt):
                     violate(
                         relative,
                         line_number,
                         "skill_injected",
                         "profile.bind.systemPrompt 含技能内容标记",
+                    )
+                if _PLUGIN_CONTENT_RE.search(system_prompt):
+                    violate(
+                        relative,
+                        line_number,
+                        "plugin_injected",
+                        "profile.bind.systemPrompt 含插件 section",
                     )
 
             elif record_type in {"tools.settled", "llm.tools_snapshot"}:
@@ -344,12 +357,19 @@ def audit_kimi_session(
             if record_type == "context.append_message":
                 message = record.get("message")
                 text = _message_text(message)
-                if any(token in text for token in ("SKILL.md", "<skill-loaded>")):
+                if _SKILL_CONTENT_RE.search(text):
                     violate(
                         relative,
                         line_number,
                         "skill_injected",
                         "context.append_message 含技能内容标记",
+                    )
+                if _PLUGIN_CONTENT_RE.search(text):
+                    violate(
+                        relative,
+                        line_number,
+                        "plugin_injected",
+                        "context.append_message 含插件 section",
                     )
 
                 def unexpected(names: Iterable[str]) -> tuple[str, ...]:

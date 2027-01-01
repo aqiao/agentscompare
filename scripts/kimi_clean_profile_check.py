@@ -26,6 +26,11 @@ MARKERS = {
     "plugin": "A12_PLUGIN_CONTROL_7F3Q9",
     "mcp": "A12_MCP_CONTROL_6P2LM",
 }
+CONTROL_CHECKS = {
+    "skill": frozenset({"skill_injected"}),
+    "plugin": frozenset({"plugin_injected"}),
+    "mcp": frozenset({"mcp_tool", "tool_catalog_mcp", "tools_announcement"}),
+}
 PROMPTS = {
     "skill": "请调用名为 a12-clean-control 的技能，然后只回复 A12_OK。",
     "plugin": "只回复 A12_OK，不要调用工具。",
@@ -195,22 +200,29 @@ def _wire_records(session_dir: Path | None):
     for path in sorted(session_dir.glob("agents/*/wire.jsonl")):
         relative = path.relative_to(session_dir).as_posix()
         try:
-            lines = path.read_text(encoding="utf-8").splitlines()
+            lines = path.read_text(encoding="utf-8").split("\n")
         except (OSError, UnicodeError):
             continue
         for line_number, line in enumerate(lines, 1):
             try:
-                record = json.loads(line)
+                record = json.loads(line.removesuffix("\r"))
             except json.JSONDecodeError:
                 continue
             yield relative, line_number, record
 
 
+def _marked_records(session_dir: Path | None, marker: str) -> list[dict[str, Any]]:
+    return [
+        {"file": file, "line": line, "record": record}
+        for file, line, record in _wire_records(session_dir) or ()
+        if any(marker in text for text in _strings(record))
+    ]
+
+
 def _observations(session_dir: Path | None, marker: str) -> list[dict[str, Any]]:
     observations = []
-    for file, line, record in _wire_records(session_dir) or ():
-        if not any(marker in text for text in _strings(record)):
-            continue
+    for item in _marked_records(session_dir, marker):
+        record = item["record"]
         record_type = str(record.get("type", "unknown"))
         channels = {record_type}
         if record_type == "profile.bind" and marker in str(record.get("systemPrompt", "")):
@@ -221,7 +233,9 @@ def _observations(session_dir: Path | None, marker: str) -> list[dict[str, Any]]
                 if f"<tools_{action}>" in text:
                     channels.add(f"context.append_message.tools_{action}")
         for channel in sorted(channels):
-            observations.append({"file": file, "line": line, "channel": channel})
+            observations.append(
+                {"file": item["file"], "line": item["line"], "channel": channel}
+            )
     return observations
 
 
@@ -376,6 +390,7 @@ def run_check(
         runs = {}
         commands = {}
         announcement_records = []
+        control_records = []
         control_labels = tuple(label for label in MARKERS if only in {"all", label})
         for label in control_labels:
             home = run_root / f"{label}-home"
@@ -406,6 +421,18 @@ def run_check(
             result, session_dir = _run(label, invocation, sandbox, raw_dir, timeout)
             result["marker"] = MARKERS[label]
             result["observations"] = _observations(session_dir, MARKERS[label])
+            if label in {"skill", "plugin"}:
+                control_records.extend(_marked_records(session_dir, MARKERS[label]))
+            audit = audit_kimi_session(
+                session_dir or home / "sessions" / "missing",
+                allowlist=profile.tool_allowlist,
+                runtime_tools=profile.runtime_tools,
+            )
+            observed_checks = {violation.check for violation in audit.violations}
+            result["audit"] = audit.to_dict()
+            result["expected_audit_checks"] = sorted(CONTROL_CHECKS[label])
+            result["observed_audit_checks"] = sorted(observed_checks)
+            result["audit_ok"] = bool(CONTROL_CHECKS[label] & observed_checks)
             if label == "mcp":
                 announcement_records = _announcement_records(session_dir)
                 result["announcement_count"] = len(announcement_records)
@@ -464,16 +491,21 @@ def run_check(
         roots = (run_root, workspace_root(), Path.home())
         summary = {
             "ok": all(
-                runs[label]["returncode"] == 0 and runs[label]["observations"]
+                runs[label]["returncode"] == 0
+                and runs[label]["observations"]
+                and runs[label]["audit_ok"]
                 for label in control_labels
-            ) and mcp_announced and isolated_clean,
+            )
+            and mcp_announced
+            and isolated_clean,
             "kimi_version": version,
             "model": model,
             "commands": commands,
             "runs": runs,
             "announcement_records": announcement_records,
         }
-        return _redact(summary, roots), _redact(announcement_records, roots)
+        fixture_records = announcement_records if only in {"all", "mcp"} else control_records
+        return _redact(summary, roots), _redact(fixture_records, roots)
 
 
 def main() -> int:
@@ -484,7 +516,11 @@ def main() -> int:
         "--only", choices=("all", "skill", "plugin", "mcp", "isolated"), default="all"
     )
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--real-fixture", type=Path)
+    parser.add_argument(
+        "--real-fixture",
+        type=Path,
+        help="写入脱敏后的真实 MCP 公告，或 --only skill/plugin 的标记记录",
+    )
     args = parser.parse_args()
     try:
         summary, announcements = run_check(args.model, args.timeout, args.only)
