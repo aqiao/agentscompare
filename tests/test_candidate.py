@@ -268,6 +268,42 @@ def test_crlf_single_line_change_has_minimal_patch_and_reproduces_worktree(
 
 
 @pytest.mark.plan("A-14-AC1")
+@pytest.mark.parametrize(
+    ("attributes", "initial_content", "changed_content"),
+    [
+        ("*.txt text eol=crlf\n", b"a\nb\n", b"a\r\nb\r\n"),
+        ("*.txt ident\n", b"$Id$\n", None),
+    ],
+)
+@pytest.mark.parametrize("committed", [False, True])
+def test_agent_attribute_changes_preserve_tracked_worktree_bytes(
+    source_repo, tmp_path, attributes, initial_content, changed_content, committed
+):
+    (source_repo / "t.txt").write_bytes(initial_content)
+    git(source_repo, "add", "t.txt")
+    git(source_repo, "commit", "-m", "attribute change baseline")
+    base = git(source_repo, "rev-parse", "HEAD")
+    if changed_content is None:
+        blob = git(source_repo, "hash-object", "t.txt")
+        changed_content = f"$Id: {blob} $\n".encode()
+    sandbox = create_sandbox(source_repo, base, root=tmp_path / "sandboxes")
+    (sandbox.repo_dir / ".gitattributes").write_text(attributes, encoding="utf-8")
+    (sandbox.repo_dir / "t.txt").write_bytes(changed_content)
+    if committed:
+        git(sandbox.repo_dir, "config", "user.name", "Agent")
+        git(sandbox.repo_dir, "config", "user.email", "agent@example.invalid")
+        git(sandbox.repo_dir, "add", ".gitattributes", "t.txt")
+        git(sandbox.repo_dir, "commit", "-m", "change attributes and tracked content")
+
+    snapshot = collect(sandbox)
+    clone = apply_patch(source_repo, snapshot.patch, tmp_path)
+
+    assert {file.path for file in snapshot.files} == {".gitattributes", "t.txt"}
+    assert git(clone, "write-tree") == snapshot.tree
+    assert worktree_state(clone) == worktree_state(sandbox.repo_dir)
+
+
+@pytest.mark.plan("A-14-AC1")
 def test_host_autocrlf_does_not_change_sandbox_checkout(source_repo, tmp_path):
     git(source_repo, "config", "--global", "core.autocrlf", "true")
     base = git(source_repo, "rev-parse", "HEAD")
@@ -816,6 +852,32 @@ def test_unchanged_files_are_not_restored_in_separate_git_processes(sandbox, mon
         assert b"deleted.txt" not in input_bytes
         assert b"script.sh" not in input_bytes
         assert b"tracked.tmp" not in input_bytes
+
+
+def test_new_files_are_batched_except_symlinks_and_newline_paths(
+    sandbox, source_repo, tmp_path, monkeypatch
+):
+    for index in range(20):
+        (sandbox.repo_dir / f"new-{index}.txt").write_text(f"new {index}\n", encoding="utf-8")
+    (sandbox.repo_dir / "line\nbreak.txt").write_text("newline path\n", encoding="utf-8")
+    (sandbox.repo_dir / "link").symlink_to("new-0.txt")
+    git_calls = []
+    original_run_git = candidate_module._run_git
+
+    def record_git(env, *args, **kwargs):
+        if "hash-object" in args or "update-index" in args:
+            git_calls.append(args)
+        return original_run_git(env, *args, **kwargs)
+
+    monkeypatch.setattr(candidate_module, "_run_git", record_git)
+
+    snapshot = collect(sandbox)
+    clone = apply_patch(source_repo, snapshot.patch, tmp_path)
+
+    assert sum("hash-object" in args for args in git_calls) == 2
+    assert sum("--index-info" in args for args in git_calls) == 1
+    assert sum("--cacheinfo" in args for args in git_calls) == 1
+    assert worktree_state(clone) == worktree_state(sandbox.repo_dir)
 
 
 def test_only_owner_execute_bit_makes_new_file_executable(sandbox):

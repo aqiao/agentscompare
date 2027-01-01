@@ -392,28 +392,48 @@ def _index_entries(
     return entries
 
 
-def _baseline_gitlink_paths(
-    metadata: Path, env: dict[str, str], run_id: str, base_commit: str
-) -> set[str]:
+def _tree_entries(
+    metadata: Path, env: dict[str, str], run_id: str, tree: str
+) -> dict[str, tuple[str, str]]:
     result = _checked_git(
         run_id,
         env,
-        "无法读取基线中的子模块",
+        "无法读取候选基线树",
         f"--git-dir={metadata}",
         "ls-tree",
         "-r",
         "-z",
-        base_commit,
+        tree,
     )
-    paths = set()
+    entries = {}
     for record in result.stdout.split(b"\0"):
         if not record:
             continue
         fields = record.split(b"\t", 1)
         object_fields = fields[0].split()
-        if len(fields) == 2 and len(object_fields) == 3 and object_fields[0] == b"160000":
-            paths.add(os.fsdecode(fields[1]))
-    return paths
+        if len(fields) != 2 or len(object_fields) != 3:
+            raise AgentsCompareError(
+                "changed_files_failed",
+                "git ls-tree 返回了无法识别的记录",
+                {"run_id": run_id, "stderr": ""},
+            )
+        entries[os.fsdecode(fields[1])] = (
+            os.fsdecode(object_fields[0]),
+            os.fsdecode(object_fields[2]),
+        )
+    return entries
+
+
+def _baseline_gitlink_paths(
+    metadata: Path, env: dict[str, str], run_id: str, base_commit: str
+) -> set[str]:
+    return {
+        path
+        for path, (mode, _object_id) in _tree_entries(
+            metadata, env, run_id, base_commit
+        ).items()
+        if mode == "160000"
+    }
 
 
 def _nested_repository_git_dir(repo_dir: Path, root: str, run_id: str) -> Path:
@@ -656,6 +676,66 @@ def _add_worktree_file(
     )
 
 
+def _add_worktree_files(
+    metadata: Path,
+    env: dict[str, str],
+    repo_dir: Path,
+    relative_paths: list[str],
+    run_id: str,
+) -> None:
+    batch = []
+    for relative in relative_paths:
+        try:
+            mode = (repo_dir / relative).lstat().st_mode
+        except OSError as exc:
+            raise AgentsCompareError(
+                "changed_files_failed",
+                f"无法读取候选文件 {relative}：{exc}",
+                {"run_id": run_id, "stderr": str(exc)[-4000:]},
+            ) from exc
+        if stat.S_ISREG(mode) and "\n" not in relative:
+            git_mode = "100755" if mode & stat.S_IXUSR else "100644"
+            batch.append((relative, git_mode))
+        else:
+            _add_worktree_file(metadata, env, repo_dir, relative, run_id)
+    if not batch:
+        return
+    result = _checked_git(
+        run_id,
+        env,
+        "无法批量写入候选文件",
+        f"--git-dir={metadata}",
+        "hash-object",
+        "-w",
+        "--no-filters",
+        "--stdin-paths",
+        input=b"\n".join(os.fsencode(relative) for relative, _mode in batch) + b"\n",
+        cwd=repo_dir,
+    )
+    object_ids = result.stdout.decode("ascii").splitlines()
+    if len(object_ids) != len(batch):
+        raise AgentsCompareError(
+            "changed_files_failed",
+            "git hash-object 返回的对象数量与候选文件数量不一致",
+            {"run_id": run_id, "stderr": result.stderr.decode(errors="replace")[-4000:]},
+        )
+    index_info = b"".join(
+        f"{mode} {object_id}\t".encode("ascii") + os.fsencode(relative) + b"\0"
+        for (relative, mode), object_id in zip(batch, object_ids, strict=True)
+    )
+    _checked_git(
+        run_id,
+        env,
+        "无法批量更新候选索引",
+        f"--git-dir={metadata}",
+        "update-index",
+        "--add",
+        "-z",
+        "--index-info",
+        input=index_info,
+    )
+
+
 def _blob_id(content: bytes) -> str:
     header = f"blob {len(content)}\0".encode("ascii")
     return hashlib.sha1(header + content).hexdigest()
@@ -664,8 +744,7 @@ def _blob_id(content: bytes) -> str:
 def _checkout_filtered_files(
     metadata: Path,
     env: dict[str, str],
-    repo_dir: Path,
-    original_tree: str,
+    base_tree: str,
     current_tree: str,
     paths: list[str],
     run_id: str,
@@ -675,7 +754,7 @@ def _checkout_filtered_files(
     contents = {}
     with tempfile.TemporaryDirectory(prefix="agentscompare-filters-") as temporary:
         root = Path(temporary)
-        for label, tree in (("original", original_tree), ("current", current_tree)):
+        for label, tree in (("base", base_tree), ("current", current_tree)):
             checkout = root / label
             checkout.mkdir()
             checkout_env = env.copy()
@@ -693,13 +772,12 @@ def _checkout_filtered_files(
                 checkout_env,
                 "无法按仓库属性批量还原候选文件",
                 f"--git-dir={metadata}",
-                f"--work-tree={repo_dir}",
+                f"--work-tree={checkout}",
                 "checkout-index",
-                f"--prefix={checkout}/",
                 "-z",
                 "--stdin",
                 input=b"\0".join(os.fsencode(path) for path in paths) + b"\0",
-                cwd=repo_dir,
+                cwd=checkout,
             )
             for relative in paths:
                 try:
@@ -717,20 +795,21 @@ def _preserve_worktree_content(
     metadata: Path,
     env: dict[str, str],
     repo_dir: Path,
-    original_entries: dict[str, tuple[str, str]],
-    original_tree: str,
+    base_entries: dict[str, tuple[str, str]],
+    base_tree: str,
     current_tree: str,
     run_id: str,
 ) -> None:
     current_entries = _index_entries(metadata, env, run_id)
     regular_modes = {"100644", "100755"}
     worktree_contents = {}
-    for relative, (mode, object_id) in current_entries.items():
+    raw_paths = []
+    for relative, (mode, _object_id) in current_entries.items():
         if mode not in regular_modes:
             continue
-        original = original_entries.get(relative)
-        if original is None or original[0] not in regular_modes:
-            _add_worktree_file(metadata, env, repo_dir, relative, run_id)
+        baseline = base_entries.get(relative)
+        if baseline is None or baseline[0] not in regular_modes:
+            raw_paths.append(relative)
             continue
         try:
             content = (repo_dir / relative).read_bytes()
@@ -740,25 +819,23 @@ def _preserve_worktree_content(
                 f"无法读取候选文件 {relative}：{exc}",
                 {"run_id": run_id, "stderr": str(exc)[-4000:]},
             ) from exc
-        original_id = original[1]
-        if object_id == original_id and _blob_id(content) == original_id:
+        if _object_id == baseline[1] and _blob_id(content) == baseline[1]:
             continue
         worktree_contents[relative] = content
 
     filtered = _checkout_filtered_files(
         metadata,
         env,
-        repo_dir,
-        original_tree,
+        base_tree,
         current_tree,
         sorted(worktree_contents),
         run_id,
     )
     for relative, content in worktree_contents.items():
         mode, object_id = current_entries[relative]
-        original_id = original_entries[relative][1]
-        if content == filtered[(original_tree, relative)]:
-            if object_id != original_id:
+        base_id = base_entries[relative][1]
+        if content == filtered[(base_tree, relative)]:
+            if object_id != base_id:
                 _checked_git(
                     run_id,
                     env,
@@ -768,12 +845,13 @@ def _preserve_worktree_content(
                     "--add",
                     "--cacheinfo",
                     mode,
-                    original_id,
+                    base_id,
                     relative,
                 )
             continue
-        if content != filtered[(current_tree, relative)]:
-            _add_worktree_file(metadata, env, repo_dir, relative, run_id)
+        if object_id == base_id or content != filtered[(current_tree, relative)]:
+            raw_paths.append(relative)
+    _add_worktree_files(metadata, env, repo_dir, raw_paths, run_id)
 
 
 def _add_worktree_to_index(
@@ -781,9 +859,6 @@ def _add_worktree_to_index(
 ) -> None:
     git_dir = f"--git-dir={metadata}"
     index_entries = _index_entries(metadata, env, run_id)
-    original_tree = _checked_git(
-        run_id, env, "无法写出属性还原原始树", git_dir, "write-tree"
-    ).stdout.decode("ascii").strip()
     current_gitlinks = {
         path for path, (mode, _object_id) in index_entries.items() if mode == "160000"
     }
@@ -874,10 +949,12 @@ def _add_worktree_to_index(
         *pathspecs,
         cwd=sandbox.repo_dir,
     )
-    for path in nested_files:
-        if path not in index_entries and path in ignored:
-            continue
-        _add_worktree_file(metadata, env, sandbox.repo_dir, path, run_id)
+    nested_paths = [
+        path
+        for path in nested_files
+        if path in index_entries or path not in ignored
+    ]
+    _add_worktree_files(metadata, env, sandbox.repo_dir, nested_paths, run_id)
     current_tree = _checked_git(
         run_id, env, "无法写出属性还原候选树", git_dir, "write-tree"
     ).stdout.decode("ascii").strip()
@@ -885,8 +962,8 @@ def _add_worktree_to_index(
         metadata,
         env,
         sandbox.repo_dir,
-        index_entries,
-        original_tree,
+        _tree_entries(metadata, env, run_id, sandbox.base_commit),
+        sandbox.base_commit,
         current_tree,
         run_id,
     )
