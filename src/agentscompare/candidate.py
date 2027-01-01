@@ -100,6 +100,7 @@ def _git_env() -> dict[str, str]:
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_COUNT": "0",
             "GIT_ATTR_NOSYSTEM": "1",
+            "GIT_NO_REPLACE_OBJECTS": "1",
         }
     )
     return env
@@ -382,6 +383,131 @@ def _index_entries(
     return entries
 
 
+def _baseline_gitlink_paths(
+    metadata: Path, env: dict[str, str], run_id: str, base_commit: str
+) -> set[str]:
+    result = _checked_git(
+        run_id,
+        env,
+        "无法读取基线中的子模块",
+        f"--git-dir={metadata}",
+        "ls-tree",
+        "-r",
+        "-z",
+        base_commit,
+    )
+    paths = set()
+    for record in result.stdout.split(b"\0"):
+        if not record:
+            continue
+        fields = record.split(b"\t", 1)
+        object_fields = fields[0].split()
+        if len(fields) == 2 and len(object_fields) == 3 and object_fields[0] == b"160000":
+            paths.add(os.fsdecode(fields[1]))
+    return paths
+
+
+def _nested_repository_git_dir(repo_dir: Path, root: str, run_id: str) -> Path:
+    dot_git = repo_dir / root / ".git"
+    try:
+        mode = dot_git.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            git_dir = dot_git
+        elif stat.S_ISREG(mode):
+            content = dot_git.read_text(encoding="utf-8").strip()
+            if not content.startswith("gitdir:"):
+                raise ValueError(".git 文件缺少 gitdir")
+            git_dir = Path(content.removeprefix("gitdir:").strip())
+            if not git_dir.is_absolute():
+                git_dir = dot_git.parent / git_dir
+        else:
+            raise ValueError(".git 必须是常规文件或真实目录")
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise AgentsCompareError(
+            "changed_files_failed",
+            f"无法读取子模块 {root} 的 Git 目录：{exc}",
+            {"run_id": run_id, "stderr": str(exc)[-4000:]},
+        ) from exc
+    _require_real_directory(git_dir, run_id, f"子模块 {root} 的 Git 目录")
+    _require_real_directory(git_dir / "objects", run_id, f"子模块 {root} 的 Git objects")
+    _require_real_directory(git_dir / "refs", run_id, f"子模块 {root} 的 Git refs")
+    return git_dir
+
+
+def _nested_repository_head(
+    repo_dir: Path, root: str, env: dict[str, str], run_id: str
+) -> str:
+    source = _nested_repository_git_dir(repo_dir, root, run_id)
+    with tempfile.TemporaryDirectory(prefix="agentscompare-submodule-") as temporary:
+        metadata = Path(temporary) / "git-dir"
+        try:
+            metadata.mkdir(mode=0o700)
+            head = source / "HEAD"
+            (metadata / "HEAD").write_bytes(head.read_bytes() if head.is_file() else b"")
+            if (source / "packed-refs").is_file():
+                (metadata / "packed-refs").write_bytes((source / "packed-refs").read_bytes())
+            (metadata / "objects").symlink_to(source / "objects", target_is_directory=True)
+            (metadata / "refs").symlink_to(source / "refs", target_is_directory=True)
+            (metadata / "config").write_text(
+                "[core]\n"
+                "\trepositoryformatversion = 0\n"
+                "\tfilemode = true\n"
+                "\tbare = false\n"
+                "\tfsmonitor = false\n"
+                "\thooksPath = /dev/null\n"
+                "\texcludesFile = /dev/null\n"
+                "\tattributesFile = /dev/null\n",
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            raise AgentsCompareError(
+                "changed_files_failed",
+                f"无法隔离子模块 {root} 的 Git 元数据：{exc}",
+                {"run_id": run_id, "stderr": str(exc)[-4000:]},
+            ) from exc
+        agent_head = _agent_head(metadata, env)
+        if agent_head is not None:
+            status_env = env.copy()
+            status_env["GIT_INDEX_FILE"] = str(Path(temporary) / "index")
+            _checked_git(
+                run_id,
+                status_env,
+                f"无法为子模块 {root} 建立隔离索引",
+                f"--git-dir={metadata}",
+                "read-tree",
+                agent_head,
+            )
+            status = _checked_git(
+                run_id,
+                status_env,
+                f"无法检查子模块 {root} 的工作树",
+                f"--git-dir={metadata}",
+                f"--work-tree={repo_dir / root}",
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--ignore-submodules=all",
+            )
+            if status.stdout:
+                raise AgentsCompareError(
+                    "changed_files_failed",
+                    f"子模块 {root} 含有未提交修改，无法回收为 Git 子模块条目",
+                    {"run_id": run_id, "stderr": status.stdout.decode(errors="replace")[-4000:]},
+                )
+    if agent_head is None:
+        raise AgentsCompareError(
+            "changed_files_failed",
+            f"无法解析子模块 {root} 的 HEAD",
+            {"run_id": run_id, "stderr": root},
+        )
+    return agent_head
+
+
+def _path_within(path: str, root: str) -> bool:
+    return path == root or path.startswith(f"{root}/")
+
+
 def _nested_repository_paths(repo_dir: Path, run_id: str) -> set[str]:
     nested = set()
 
@@ -526,14 +652,52 @@ def _add_worktree_to_index(
 ) -> None:
     git_dir = f"--git-dir={metadata}"
     index_entries = _index_entries(metadata, env, run_id)
+    current_gitlinks = {path for path, mode in index_entries.items() if mode == "160000"}
+    baseline_gitlinks = current_gitlinks & _baseline_gitlink_paths(
+        metadata, env, run_id, sandbox.base_commit
+    )
+    preserved_gitlinks = {
+        path
+        for path in baseline_gitlinks
+        if (sandbox.repo_dir / path).is_dir() and not (sandbox.repo_dir / path).is_symlink()
+    }
     nested_roots = _nested_repository_paths(sandbox.repo_dir, run_id)
-    nested_roots.update(path for path, mode in index_entries.items() if mode == "160000")
+    nested_roots.update(current_gitlinks - baseline_gitlinks)
+    nested_roots = {
+        path
+        for path in nested_roots
+        if not any(_path_within(path, root) for root in baseline_gitlinks)
+    }
+    ignored_roots = _ignored_paths(
+        metadata, env, sandbox.repo_dir, sorted(nested_roots), run_id
+    )
+    nested_roots = {
+        root
+        for root in nested_roots
+        if root not in ignored_roots
+        or any(_path_within(path, root) for path in index_entries)
+    }
     nested_roots = _top_level_paths(nested_roots)
     nested_files = _nested_worktree_files(sandbox.repo_dir, nested_roots, run_id)
     ignored = _ignored_paths(metadata, env, sandbox.repo_dir, nested_files, run_id)
 
+    for root in sorted(preserved_gitlinks):
+        if os.path.lexists(sandbox.repo_dir / root / ".git"):
+            head = _nested_repository_head(sandbox.repo_dir, root, env, run_id)
+            _checked_git(
+                run_id,
+                env,
+                f"无法更新基线子模块 {root} 的候选条目",
+                git_dir,
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "160000",
+                head,
+                root,
+            )
     for path in index_entries:
-        if any(path == root or path.startswith(f"{root}/") for root in nested_roots):
+        if any(_path_within(path, root) for root in nested_roots):
             _checked_git(
                 run_id,
                 env,
@@ -544,7 +708,10 @@ def _add_worktree_to_index(
                 "--",
                 path,
             )
-    pathspecs = [f":(exclude,top,literal){root}" for root in sorted(nested_roots)]
+    pathspecs = [
+        f":(exclude,top,literal){root}"
+        for root in sorted((nested_roots - ignored_roots) | preserved_gitlinks)
+    ]
     _checked_git(
         run_id,
         env,

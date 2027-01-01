@@ -109,6 +109,27 @@ def manifest_bytes(snapshot) -> bytes:
     return (json.dumps(manifest, ensure_ascii=True, indent=2, sort_keys=False) + "\n").encode()
 
 
+def add_baseline_submodule(source_repo: Path, tmp_path: Path) -> str:
+    submodule = tmp_path / "submodule-source"
+    run_git("init", "-b", "main", str(submodule))
+    git(submodule, "config", "user.name", "Submodule Tests")
+    git(submodule, "config", "user.email", "submodule@example.invalid")
+    (submodule / "library.txt").write_text("library\n", encoding="utf-8")
+    git(submodule, "add", "library.txt")
+    git(submodule, "commit", "-m", "library baseline")
+    git(
+        source_repo,
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        str(submodule),
+        "vendor/lib",
+    )
+    git(source_repo, "commit", "-m", "add baseline submodule")
+    return git(source_repo, "rev-parse", "HEAD")
+
+
 @pytest.mark.plan("A-14-AC1")
 @pytest.mark.plan("A-14-AC3")
 def test_patch_reproduces_all_worktree_changes_on_new_baseline_clone(
@@ -319,6 +340,110 @@ def test_unresolvable_agent_head_falls_back_to_base_tree(sandbox):
     (sandbox.repo_dir / ".git" / "HEAD").write_text(
         f"{sandbox.base_commit}\n", encoding="ascii"
     )
+    parents = git(sandbox.repo_dir, "show", "-s", "--format=%P", snapshot.commit)
+    assert parents == sandbox.base_commit
+
+
+def test_unchanged_baseline_submodule_does_not_create_candidate(source_repo, tmp_path):
+    base = add_baseline_submodule(source_repo, tmp_path)
+    sandbox = create_sandbox(source_repo, base, root=tmp_path / "sandboxes")
+
+    snapshot = collect(sandbox)
+
+    assert snapshot.has_changes is False
+    assert snapshot.commit is None
+    assert snapshot.files == ()
+    assert snapshot.patch == b""
+
+
+def test_baseline_submodule_is_absent_from_unrelated_file_patch(source_repo, tmp_path):
+    base = add_baseline_submodule(source_repo, tmp_path)
+    sandbox = create_sandbox(source_repo, base, root=tmp_path / "sandboxes")
+    (sandbox.repo_dir / "tracked.txt").write_text("changed outside submodule\n", encoding="utf-8")
+
+    snapshot = collect(sandbox)
+
+    assert snapshot.has_changes is True
+    assert [file.path for file in snapshot.files] == ["tracked.txt"]
+    assert b"vendor/lib" not in snapshot.patch
+    assert b"Subproject commit" not in snapshot.patch
+
+
+def test_checked_out_baseline_submodule_must_not_have_uncommitted_changes(
+    source_repo, tmp_path
+):
+    base = add_baseline_submodule(source_repo, tmp_path)
+    sandbox = create_sandbox(source_repo, base, root=tmp_path / "sandboxes")
+    git(
+        sandbox.repo_dir,
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "update",
+        "--init",
+        "vendor/lib",
+    )
+
+    unchanged = collect(sandbox)
+    assert unchanged.has_changes is False
+
+    (sandbox.repo_dir / "vendor" / "lib" / "library.txt").write_text(
+        "uncommitted submodule change\n", encoding="utf-8"
+    )
+    with pytest.raises(AgentsCompareError) as error:
+        collect(sandbox)
+    assert error.value.code == "changed_files_failed"
+
+
+def test_ignored_nested_repository_is_skipped_without_failing_collection(sandbox):
+    nested = sandbox.repo_dir / "ignored-dir" / "pkg"
+    nested.mkdir(parents=True)
+    run_git("init", str(nested))
+    (nested / "dependency.txt").write_text("ignored dependency\n", encoding="utf-8")
+
+    snapshot = collect(sandbox)
+
+    assert snapshot.has_changes is False
+    assert snapshot.files == ()
+    assert b"ignored-dir" not in snapshot.patch
+
+
+def test_tracked_files_in_ignored_nested_repository_are_still_updated(source_repo, tmp_path):
+    nested = source_repo / "ignored-dir" / "pkg"
+    nested.mkdir(parents=True)
+    (nested / "tracked.txt").write_text("baseline\n", encoding="utf-8")
+    git(source_repo, "add", "-f", "ignored-dir/pkg/tracked.txt")
+    git(source_repo, "commit", "-m", "track file in ignored directory")
+    base = git(source_repo, "rev-parse", "HEAD")
+    sandbox = create_sandbox(source_repo, base, root=tmp_path / "sandboxes")
+    nested_sandbox = sandbox.repo_dir / "ignored-dir" / "pkg"
+    run_git("init", str(nested_sandbox))
+    (nested_sandbox / "tracked.txt").write_text("changed\n", encoding="utf-8")
+    (nested_sandbox / "untracked.txt").write_text("ignored\n", encoding="utf-8")
+
+    snapshot = collect(sandbox)
+
+    assert [file.path for file in snapshot.files] == ["ignored-dir/pkg/tracked.txt"]
+    assert b"changed" in snapshot.patch
+    assert b"untracked.txt" not in snapshot.patch
+
+
+def test_replace_refs_cannot_hide_agent_commits(sandbox):
+    git(sandbox.repo_dir, "config", "user.name", "Agent")
+    git(sandbox.repo_dir, "config", "user.email", "agent@example.invalid")
+    (sandbox.repo_dir / "tracked.txt").write_text("visible despite replace\n", encoding="utf-8")
+    git(sandbox.repo_dir, "add", "tracked.txt")
+    git(sandbox.repo_dir, "commit", "-m", "agent commit")
+    head = git(sandbox.repo_dir, "rev-parse", "HEAD")
+    git(sandbox.repo_dir, "replace", sandbox.base_commit, head)
+
+    snapshot = collect(sandbox)
+
+    assert snapshot.agent_head == head
+    assert snapshot.agent_commits == (head,)
+    assert snapshot.has_changes is True
+    assert [file.path for file in snapshot.files] == ["tracked.txt"]
+    assert b"visible despite replace" in snapshot.patch
     parents = git(sandbox.repo_dir, "show", "-s", "--format=%P", snapshot.commit)
     assert parents == sandbox.base_commit
 
