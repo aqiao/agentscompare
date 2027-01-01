@@ -30,6 +30,7 @@ from agentscompare.events.envelope import (
     parse_envelope_line,
     serialize_envelope,
 )
+from agentscompare.redaction import REDACTION_VERSION, redact_value
 from agentscompare.store import transaction
 
 RAW_EVENTS_NAME = "raw-events.jsonl"
@@ -44,6 +45,7 @@ class RegenerateResult:
 
     converter: str
     converter_version: str
+    redaction_version: str
     event_count: int
     sha256: str
 
@@ -100,8 +102,9 @@ def _convert_line(
     accepted = []
     for converted in converted_events:
         try:
-            _payload_for_sqlite(conn, converted.payload)
-        except AgentsCompareError:
+            payload = redact_value(converted.payload)
+            _payload_for_sqlite(conn, payload)
+        except (AgentsCompareError, RecursionError):
             accepted.append(
                 ConvertedEvent(
                     event_type="event.parse_failed",
@@ -118,7 +121,13 @@ def _convert_line(
                 )
             )
         else:
-            accepted.append(converted)
+            accepted.append(
+                ConvertedEvent(
+                    event_type=converted.event_type,
+                    payload=payload,
+                    timestamp=converted.timestamp,
+                )
+            )
     return accepted
 
 
@@ -149,16 +158,18 @@ def _upsert_conversion(
     raw_sha256: str,
     events_sha256: str,
     event_count: int,
+    redaction_version: str,
 ) -> None:
     conn.execute(
         """
         INSERT INTO event_conversion (
-            run_id, converter, converter_version, raw_sha256, events_sha256,
-            event_count, generated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            run_id, converter, converter_version, redaction_version,
+            raw_sha256, events_sha256, event_count, generated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(run_id) DO UPDATE SET
             converter = excluded.converter,
             converter_version = excluded.converter_version,
+            redaction_version = excluded.redaction_version,
             raw_sha256 = excluded.raw_sha256,
             events_sha256 = excluded.events_sha256,
             event_count = excluded.event_count,
@@ -168,6 +179,7 @@ def _upsert_conversion(
             run_id,
             converter.name,
             converter.version,
+            redaction_version,
             raw_sha256,
             events_sha256,
             event_count,
@@ -379,7 +391,9 @@ class EventRecorder:
         pending: list[dict] = []
         pending_by_sequence: dict[int, dict] = {}
         for envelope in envelopes:
-            serialized = serialize_envelope(envelope)
+            redacted = dict(envelope)
+            redacted["payload"] = redact_value(redacted.get("payload"))
+            serialized = serialize_envelope(redacted)
             validated = parse_envelope_line(serialized[:-1])
             if validated["run_id"] != self.run_id:
                 raise AgentsCompareError("events_corrupt", "事件 run_id 与记录器不一致")
@@ -525,6 +539,7 @@ class EventRecorder:
                 raw_sha256,
                 events_sha256,
                 self._last_sequence,
+                REDACTION_VERSION,
             )
         self._closed = True
 
@@ -675,6 +690,7 @@ def regenerate_events(
                 raw_sha256,
                 events_sha256,
                 len(envelopes),
+                REDACTION_VERSION,
             )
     except BaseException:
         try:
@@ -686,4 +702,10 @@ def regenerate_events(
                     conn.execute("DELETE FROM artifact WHERE id = ?", (artifact_id,))
         raise
 
-    return RegenerateResult(selected.name, selected.version, len(envelopes), events_sha256)
+    return RegenerateResult(
+        converter=selected.name,
+        converter_version=selected.version,
+        redaction_version=REDACTION_VERSION,
+        event_count=len(envelopes),
+        sha256=events_sha256,
+    )
