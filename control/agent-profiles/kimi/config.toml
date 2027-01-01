@@ -1,0 +1,35 @@
+# Provider/model format: https://www.kimi.com/code/docs/en/kimi-code-cli/configuration/providers.html
+# Permission rule format: https://www.kimi.com/code/docs/en/kimi-code-cli/configuration/config-files.html#permission
+# Data location: https://www.kimi.com/code/docs/en/kimi-code-cli/configuration/data-locations.html
+# Kimi 2.11.1 resolves file-tool paths before permission matching. A static /** deny
+# therefore rejects repository-relative calls too. The platform sandbox and path audit
+# enforce the current-repository boundary; these rules disable shell and network tools.
+
+[providers."managed:kimi-code"]
+type = "kimi"
+base_url = "https://api.kimi.com/coding/v1"
+
+[providers."managed:kimi-code".oauth]
+storage = "file"
+key = "kimi-code"
+
+[models."kimi-code/k3.2-flash"]
+provider = "managed:kimi-code"
+model = "k3.2-flash"
+max_context_size = 1048576
+capabilities = ["thinking", "always_thinking", "image_in", "video_in", "tool_use"]
+
+[[permission.rules]]
+decision = "deny"
+pattern = "Bash"
+reason = "Shell commands are outside the controlled tool boundary"
+
+[[permission.rules]]
+decision = "deny"
+pattern = "WebSearch"
+reason = "Network access is disabled"
+
+[[permission.rules]]
+decision = "deny"
+pattern = "FetchURL"
+reason = "Network access is disabled"

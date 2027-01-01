@@ -1,5 +1,14 @@
 """Agent Adapter 公共接口与子进程实现。"""
 
+from agentscompare.adapters.kimi_profile import (
+    KIMI_PROFILE_HASH_SCHEMA,
+    KimiInvocation,
+    KimiProfile,
+    build_kimi_invocation,
+    effective_config_hash,
+    load_kimi_profile,
+    to_agent_profile,
+)
 from agentscompare.adapters.process import SubprocessAgentProcess, collect_from_control_dir
 from agentscompare.adapters.spi import (
     ADAPTER_SPI_VERSION,
@@ -32,6 +41,9 @@ from agentscompare.adapters.spi import (
 __all__ = [
     "ADAPTER_SPI_VERSION",
     "FORBIDDEN_QUALITY_FIELDS",
+    "KIMI_PROFILE_HASH_SCHEMA",
+    "KimiInvocation",
+    "KimiProfile",
     "USAGE_CHANNELS",
     "USAGE_UNITS",
     "AccountSnapshot",
@@ -53,8 +65,12 @@ __all__ = [
     "Unsupported",
     "UsageRecord",
     "UsageRecords",
+    "build_kimi_invocation",
     "collect_from_control_dir",
+    "effective_config_hash",
     "find_quality_fields",
     "get_adapter",
+    "load_kimi_profile",
     "register_adapter",
+    "to_agent_profile",
 ]

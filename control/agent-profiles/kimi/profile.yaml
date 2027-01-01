@@ -1,0 +1,12 @@
+schema_version: 1
+name: agentscompare-kimi
+agent_file: agent.md
+skills_dir: skills
+config_file: config.toml
+env:
+  KIMI_DISABLE_TELEMETRY: "1"
+  KIMI_CODE_NO_AUTO_UPDATE: "1"
+  KIMI_CODE_BUILTIN_PRODUCT_SKILLS: "0"
+  KIMI_CODE_PERSISTENCE_MINIDB_READMODEL: "0"
+runtime_tools:
+  - select_tools
