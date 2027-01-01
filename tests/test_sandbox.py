@@ -366,6 +366,34 @@ def test_metadata_failure_cleans_incomplete_sandbox(
     assert list(sandbox_root.iterdir()) == []
 
 
+def test_metadata_rewrite_is_atomic_and_initial_write_is_exclusive(
+    repo_history, sandbox_root, monkeypatch
+):
+    sandbox = create_sandbox(repo_history.path, repo_history.base)
+    metadata_path = sandbox.path / "sandbox.json"
+    original = metadata_path.read_bytes()
+    updated = replace(sandbox, run_id="updated-run")
+    original_replace = sandbox_module.os.replace
+
+    def fail_replace(source, target):
+        assert Path(source).parent == metadata_path.parent
+        assert Path(target) == metadata_path
+        raise OSError("模拟原子替换失败")
+
+    monkeypatch.setattr(sandbox_module.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="模拟原子替换失败"):
+        sandbox_module._write_metadata(metadata_path, updated, atomic_replace=True)
+
+    assert metadata_path.read_bytes() == original
+    assert list(metadata_path.parent.glob(f".{metadata_path.name}.*")) == []
+    monkeypatch.setattr(sandbox_module.os, "replace", original_replace)
+    sandbox_module._write_metadata(metadata_path, updated, atomic_replace=True)
+    assert load_sandbox(sandbox.path).run_id == "updated-run"
+    with pytest.raises(FileExistsError):
+        sandbox_module._write_metadata(metadata_path, sandbox)
+    assert load_sandbox(sandbox.path).run_id == "updated-run"
+
+
 def test_prepare_run_sandbox_records_path_and_rejects_reassignment(
     db, ready_task, sandbox_root
 ):
@@ -437,6 +465,43 @@ def test_load_rejects_invalid_metadata_without_modifying_it(repo_history, sandbo
 
     assert error.value.code == "sandbox_invalid"
     assert metadata.read_text(encoding="utf-8") == "not json\n"
+
+
+def test_load_supports_legacy_metadata_without_git_config_digests(
+    repo_history, sandbox_root
+):
+    sandbox = create_sandbox(repo_history.path, repo_history.base)
+    metadata_path = sandbox.path / "sandbox.json"
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    del metadata["git_config_digests"]
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+    loaded = load_sandbox(sandbox.path)
+
+    assert loaded.git_config_digests is None
+
+
+@pytest.mark.parametrize(
+    "digests",
+    [
+        [],
+        "config",
+        {"config": "0" * 63},
+        {"config": "A" * 64},
+        {"config": 0},
+    ],
+)
+def test_load_rejects_invalid_git_config_digests(repo_history, sandbox_root, digests):
+    sandbox = create_sandbox(repo_history.path, repo_history.base)
+    metadata_path = sandbox.path / "sandbox.json"
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    metadata["git_config_digests"] = digests
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+    with pytest.raises(AgentsCompareError) as error:
+        load_sandbox(sandbox.path)
+
+    assert error.value.code == "sandbox_invalid"
 
 
 @pytest.mark.parametrize("mode", [0o000, 0o200, 0o300, 0o500, 0o600])
@@ -532,6 +597,24 @@ def test_metadata_records_frozen_fields(repo_history, sandbox_root):
         "base_commit": repo_history.base,
         "branch": "release",
         "created_at": sandbox.created_at,
+        "git_config_digests": dict(sandbox.git_config_digests),
     }
+    assert "config" in sandbox.git_config_digests
+    assert all(
+        len(digest) == 64 and digest == digest.lower()
+        for digest in sandbox.git_config_digests.values()
+    )
     assert git(sandbox.repo_dir, "branch", "-a").splitlines() == ["* release"]
     assert os.environ["AGENTSCOMPARE_SANDBOX_ROOT"] == str(sandbox_root)
+
+def test_global_smudge_filters_are_ignored_during_checkout(repo_history, sandbox_root):
+    (repo_history.path / ".gitattributes").write_text("tracked.txt filter=host\n", encoding="utf-8")
+    git(repo_history.path, "add", ".gitattributes")
+    git(repo_history.path, "commit", "-m", "host filter attributes")
+    base = git(repo_history.path, "rev-parse", "HEAD")
+    git(repo_history.path, "config", "--global", "filter.host.smudge", "sed s/baseline/smudged/")
+    git(repo_history.path, "config", "--global", "filter.host.clean", "cat")
+
+    sandbox = create_sandbox(repo_history.path, base)
+
+    assert (sandbox.repo_dir / "tracked.txt").read_text(encoding="utf-8") == "baseline\n"

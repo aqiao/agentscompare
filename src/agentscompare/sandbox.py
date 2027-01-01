@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -10,8 +11,9 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import tempfile
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -29,6 +31,7 @@ _GIT_ENV_VARS = (
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
 )
 _BASE_COMMIT_PATTERN = re.compile(r"^[0-9a-f]{40}$")
+_GIT_CONFIG_DIGEST_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 
 
 @dataclass(frozen=True)
@@ -42,6 +45,7 @@ class Sandbox:
     run_id: str | None
     project_id: str | None
     created_at: str
+    git_config_digests: Mapping[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -59,8 +63,21 @@ def _root_path(root: Path | None) -> Path:
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
-    for name in _GIT_ENV_VARS:
-        env.pop(name, None)
+    for name in tuple(env):
+        if name in _GIT_ENV_VARS or name == "GIT_CONFIG_PARAMETERS" or name.startswith(
+            "GIT_CONFIG_"
+        ):
+            env.pop(name, None)
+    env.update(
+        {
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_SYSTEM": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_COUNT": "0",
+            "GIT_ATTR_NOSYSTEM": "1",
+            "GIT_OPTIONAL_LOCKS": "0",
+        }
+    )
     try:
         return subprocess.run(
             ["git", "-C", str(repo), *args],
@@ -109,7 +126,39 @@ def _clone_git(repo: Path, operation: str, *args: str) -> None:
         )
 
 
-def _write_metadata(path: Path, sandbox: Sandbox) -> None:
+def _git_config_digests(repo_dir: Path) -> dict[str, str]:
+    git_dir = repo_dir / ".git"
+    paths = []
+
+    def collect(path: Path) -> None:
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            return
+        if stat.S_ISDIR(mode):
+            with os.scandir(path) as entries:
+                for entry in entries:
+                    collect(Path(entry.path))
+        else:
+            paths.append(path)
+
+    collect(git_dir / "config")
+    collect(git_dir / "config.worktree")
+    collect(git_dir / "hooks")
+    collect(git_dir / "info")
+    digests = {}
+    for path in paths:
+        if path.is_symlink():
+            content = b"symlink\0" + os.fsencode(os.readlink(path))
+        elif path.is_file():
+            content = path.read_bytes()
+        else:
+            content = f"other\0{stat.S_IFMT(path.lstat().st_mode)}".encode("ascii")
+        digests[path.relative_to(git_dir).as_posix()] = hashlib.sha256(content).hexdigest()
+    return dict(sorted(digests.items()))
+
+
+def _write_metadata(path: Path, sandbox: Sandbox, *, atomic_replace: bool = False) -> None:
     metadata = {
         "schema_version": 1,
         "sandbox_id": sandbox.id,
@@ -119,11 +168,25 @@ def _write_metadata(path: Path, sandbox: Sandbox) -> None:
         "branch": sandbox.branch,
         "created_at": sandbox.created_at,
     }
+    if sandbox.git_config_digests is not None:
+        metadata["git_config_digests"] = dict(sandbox.git_config_digests)
     content = json.dumps(metadata, ensure_ascii=False, indent=2) + "\n"
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-        stream.write(content)
-    path.chmod(0o600)
+    if not atomic_replace:
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write(content)
+        path.chmod(0o600)
+        return
+
+    descriptor, temporary_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    temporary_path = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write(content)
+        temporary_path.chmod(0o600)
+        os.replace(temporary_path, path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
 
 
 def create_sandbox(
@@ -204,7 +267,16 @@ def create_sandbox(
             "HEAD",
             f"refs/heads/{branch}",
         )
-        _clone_git(sandbox.repo_dir, "checkout", "checkout", "-f")
+        _clone_git(
+            sandbox.repo_dir,
+            "checkout",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.eol=lf",
+            "checkout",
+            "-f",
+        )
         (sandbox.repo_dir / ".git" / "FETCH_HEAD").unlink(missing_ok=True)
 
         head = _git(sandbox.repo_dir, "rev-parse", "HEAD")
@@ -219,6 +291,8 @@ def create_sandbox(
                     "stderr": head.stderr,
                 },
             )
+        sandbox = replace(sandbox, git_config_digests=_git_config_digests(sandbox.repo_dir))
+        _write_metadata(sandbox.path / "sandbox.json", sandbox, atomic_replace=True)
     except BaseException as exc:
         try:
             partial_path, _ = _validate_sandbox_path(
@@ -301,6 +375,7 @@ def load_sandbox(path: Path, *, root: Path | None = None) -> Sandbox:
         run_id = metadata["run_id"]
         project_id = metadata["project_id"]
         created_at = metadata["created_at"]
+        git_config_digests = metadata.get("git_config_digests")
         if sandbox_id != sandbox_path.name:
             raise ValueError("sandbox_id 与目录名不一致")
         if not isinstance(base_commit, str) or _BASE_COMMIT_PATTERN.fullmatch(base_commit) is None:
@@ -312,6 +387,16 @@ def load_sandbox(path: Path, *, root: Path | None = None) -> Sandbox:
         for name, value in (("run_id", run_id), ("project_id", project_id)):
             if value is not None and not isinstance(value, str):
                 raise ValueError(f"{name} 必须是字符串或 null")
+        if git_config_digests is not None:
+            if not isinstance(git_config_digests, dict):
+                raise ValueError("git_config_digests 必须是字符串到 SHA-256 的映射")
+            for path, digest in git_config_digests.items():
+                if not isinstance(path, str):
+                    raise ValueError("git_config_digests 的路径必须是字符串")
+                if not isinstance(digest, str) or _GIT_CONFIG_DIGEST_PATTERN.fullmatch(
+                    digest
+                ) is None:
+                    raise ValueError("git_config_digests 的摘要必须是 64 位小写十六进制字符串")
     except (OSError, UnicodeError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
         raise AgentsCompareError(
             "sandbox_invalid", f"无法解析沙箱元数据 {metadata_path}：{exc}"
@@ -326,6 +411,7 @@ def load_sandbox(path: Path, *, root: Path | None = None) -> Sandbox:
         run_id=run_id,
         project_id=project_id,
         created_at=created_at,
+        git_config_digests=git_config_digests,
     )
 
 
