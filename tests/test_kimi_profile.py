@@ -69,7 +69,9 @@ def test_controlled_profile_layout_and_metadata():
     rules = config["permission"]["rules"]
     assert all(rule["decision"] == "deny" for rule in rules)
     patterns = {rule["pattern"] for rule in rules}
-    assert {"Bash", "WebSearch", "FetchURL", "Read(/*)", "Write(../*)"} <= patterns
+    assert {"Bash", "WebSearch", "FetchURL"} <= patterns
+    for tool in profile.tool_allowlist:
+        assert {f"{tool}(/**)", f"{tool}(**/../**)", f"{tool}(~/**)"} <= patterns
 
 
 @pytest.mark.plan("A-12-AC1")
@@ -131,6 +133,25 @@ def test_effective_hash_changes_with_argv_template(profile_root, monkeypatch):
     assert profile_hash(profile_root) != before
 
 
+@pytest.mark.parametrize("link_kind", ["file", "directory"])
+def test_profile_symlinks_are_invalid_during_load_and_hash(profile_root, tmp_path, link_kind):
+    profile = load_kimi_profile(profile_root)
+    external = tmp_path / "external"
+    if link_kind == "directory":
+        external.mkdir()
+        external.joinpath("SKILL.md").write_text("uncontrolled", encoding="utf-8")
+    else:
+        external.write_text("uncontrolled", encoding="utf-8")
+    (profile.skills_dir / "linked").symlink_to(external)
+
+    with pytest.raises(AgentsCompareError) as caught:
+        load_kimi_profile(profile_root)
+    assert caught.value.code == "kimi_profile_invalid"
+    with pytest.raises(AgentsCompareError) as caught:
+        effective_config_hash(profile, model=MODEL, kimi_version=VERSION)
+    assert caught.value.code == "kimi_profile_invalid"
+
+
 def test_invocation_matches_d04_and_prepares_clean_home(profile_root, tmp_path):
     profile = load_kimi_profile(profile_root)
     home = tmp_path / "run-home"
@@ -170,6 +191,101 @@ def test_invocation_matches_d04_and_prepares_clean_home(profile_root, tmp_path):
     assert invocation.effective_config_hash == effective_config_hash(
         profile, model=MODEL, kimi_version=VERSION
     )
+
+
+def test_invocation_accepts_an_existing_empty_home(profile_root, tmp_path):
+    home = tmp_path / "run-home"
+    home.mkdir()
+
+    invocation = build(
+        load_kimi_profile(profile_root),
+        home,
+        credentials_source=tmp_path / "empty-default-data",
+    )
+
+    assert invocation.kimi_home == home
+    assert (home / "config.toml").is_file()
+
+
+@pytest.mark.parametrize("entry_name", ["mcp.json", "plugins"])
+def test_invocation_rejects_nonempty_home_without_modifying_it(
+    profile_root, tmp_path, entry_name
+):
+    profile = load_kimi_profile(profile_root)
+    home = tmp_path / "run-home"
+    entry = home / entry_name
+    if entry_name == "plugins":
+        entry.mkdir(parents=True)
+        entry.joinpath("installed.json").write_text("marker", encoding="utf-8")
+    else:
+        home.mkdir()
+        entry.write_text("marker", encoding="utf-8")
+
+    with pytest.raises(AgentsCompareError) as caught:
+        build(profile, home, credentials_source=tmp_path / "empty-default-data")
+
+    assert caught.value.code == "kimi_profile_invalid"
+    assert not (home / "config.toml").exists()
+    if entry.is_dir():
+        assert entry.joinpath("installed.json").read_text(encoding="utf-8") == "marker"
+    else:
+        assert entry.read_text(encoding="utf-8") == "marker"
+
+
+def test_invocation_resolves_relative_home(profile_root, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+    invocation = build(
+        load_kimi_profile(profile_root),
+        Path("run-home"),
+        credentials_source=tmp_path / "empty-default-data",
+    )
+
+    assert invocation.kimi_home == tmp_path / "run-home"
+    assert invocation.env["KIMI_CODE_HOME"] == str(tmp_path / "run-home")
+
+
+def test_invocation_rejects_explicit_credentials_source_as_home(profile_root, tmp_path):
+    source = tmp_path / "default-data"
+    source.mkdir()
+
+    with pytest.raises(AgentsCompareError) as caught:
+        build(load_kimi_profile(profile_root), source, credentials_source=source)
+
+    assert caught.value.code == "kimi_profile_invalid"
+    assert list(source.iterdir()) == []
+
+
+def test_invocation_rejects_default_user_data_root_as_home(
+    profile_root, tmp_path, monkeypatch
+):
+    fake_os_home = tmp_path / "os-home"
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_os_home))
+
+    with pytest.raises(AgentsCompareError) as caught:
+        build(load_kimi_profile(profile_root), fake_os_home / ".kimi-code")
+
+    assert caught.value.code == "kimi_profile_invalid"
+    assert not (fake_os_home / ".kimi-code").exists()
+
+
+def test_invocation_uses_base_env_data_root_for_default_credentials(profile_root, tmp_path):
+    source = tmp_path / "custom-default-data"
+    credentials = source / "credentials"
+    credentials.mkdir(parents=True)
+    credentials.joinpath("managed.json").write_text(
+        '{"token":"fixture-only"}', encoding="utf-8"
+    )
+
+    invocation = build(
+        load_kimi_profile(profile_root),
+        tmp_path / "run-home",
+        base_env={"KIMI_CODE_HOME": str(source)},
+    )
+
+    copied = invocation.kimi_home / "credentials" / "managed.json"
+    assert copied.read_text(encoding="utf-8") == '{"token":"fixture-only"}'
+    assert stat.S_IMODE(copied.stat().st_mode) == 0o600
 
 
 def test_invocation_copies_only_login_credentials_with_private_modes(profile_root, tmp_path):

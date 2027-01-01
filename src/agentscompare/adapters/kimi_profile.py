@@ -3,12 +3,17 @@
 Kimi 官方 Data locations 文档确认配置位于 ``<KIMI_CODE_HOME>/config.toml``，
 登录凭据位于 ``<KIMI_CODE_HOME>/credentials/<name>.json``：
 https://www.kimi.com/code/docs/en/kimi-code-cli/configuration/data-locations.html
+
+``build_kimi_invocation`` 的可选 ``credentials_source`` 是登录凭据的数据根目录。
+缺省时优先使用 ``base_env["KIMI_CODE_HOME"]``，否则使用 ``~/.kimi-code``；
+只读取并复制该目录下 ``credentials/`` 的直接子级 ``*.json`` 文件。
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -77,6 +82,28 @@ def _read_yaml(path: Path) -> Any:
         raise _invalid(f"无法解析 Kimi profile YAML：{path.name}", path=path.name) from exc
 
 
+def _profile_files(root: Path) -> list[Path]:
+    if root.is_symlink():
+        raise _invalid("Kimi profile 不允许包含符号链接", path=root.name)
+    files = []
+    directories = [root]
+    while directories:
+        directory = directories.pop()
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                path = Path(entry.path)
+                relative = path.relative_to(root).as_posix()
+                if entry.is_symlink():
+                    raise _invalid("Kimi profile 不允许包含符号链接", path=relative)
+                if entry.is_dir(follow_symlinks=False):
+                    directories.append(path)
+                elif entry.is_file(follow_symlinks=False):
+                    files.append(path)
+                else:
+                    raise _invalid("Kimi profile 只支持普通文件和目录", path=relative)
+    return files
+
+
 def _profile_path(root: Path, value: Any, field: str) -> Path:
     if not isinstance(value, str) or not value.strip():
         raise _invalid(f"Kimi profile 字段 {field} 必须是非空字符串", field=field)
@@ -131,6 +158,7 @@ def load_kimi_profile(root: Path | None = None) -> KimiProfile:
     )
     if not profile_root.is_dir():
         raise _not_found(profile_root)
+    _profile_files(profile_root)
 
     manifest_file = profile_root / "profile.yaml"
     if not manifest_file.is_file():
@@ -190,14 +218,13 @@ def effective_config_hash(
 ) -> str:
     _require_model(model)
     files = []
-    for path in profile.root.rglob("*"):
-        if path.is_file():
-            files.append(
-                {
-                    "path": path.relative_to(profile.root).as_posix(),
-                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-                }
-            )
+    for path in _profile_files(profile.root):
+        files.append(
+            {
+                "path": path.relative_to(profile.root).as_posix(),
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            }
+        )
     files.sort(key=lambda item: item["path"])
     effective_config = {
         "schema": KIMI_PROFILE_HASH_SCHEMA,
@@ -240,6 +267,26 @@ def build_kimi_invocation(
     credentials_source: Path | None = None,
 ) -> KimiInvocation:
     _require_model(model)
+    requested_home = kimi_home.expanduser()
+    if requested_home.is_symlink():
+        raise _invalid("Kimi Run 数据目录不能是符号链接", field="kimi_home")
+    kimi_home = requested_home.resolve()
+    user_data_root = (Path.home() / ".kimi-code").resolve()
+    configured_source = base_env.get("KIMI_CODE_HOME") if base_env is not None else None
+    default_source = Path(configured_source) if configured_source else user_data_root
+    source = credentials_source if credentials_source is not None else default_source
+    source = source.expanduser().resolve()
+    if kimi_home in {source, user_data_root}:
+        raise _invalid(
+            "Kimi Run 数据目录不能与用户凭据数据根相同",
+            field="kimi_home",
+        )
+    if kimi_home.exists() and (not kimi_home.is_dir() or any(kimi_home.iterdir())):
+        raise _invalid(
+            "Kimi Run 数据目录必须不存在或为空目录",
+            field="kimi_home",
+        )
+
     argv = tuple(
         argument.format(
             model=model,
@@ -258,7 +305,6 @@ def build_kimi_invocation(
     config_target = kimi_home / "config.toml"
     shutil.copyfile(profile.config_file, config_target)
     config_target.chmod(0o600)
-    source = credentials_source if credentials_source is not None else Path.home() / ".kimi-code"
     _copy_login_credentials(source, kimi_home)
 
     return KimiInvocation(

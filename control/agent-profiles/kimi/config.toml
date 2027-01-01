@@ -1,5 +1,7 @@
 # Permission rule format: https://www.kimi.com/code/docs/en/kimi-code-cli/configuration/config-files.html#permission
 # Data location: https://www.kimi.com/code/docs/en/kimi-code-cli/configuration/data-locations.html
+# File calls should use repository-relative paths. The platform sandbox and path audit
+# enforce the current-repository boundary because this static file cannot name that prefix.
 
 [[permission.rules]]
 decision = "deny"
@@ -18,60 +20,75 @@ reason = "Network access is disabled"
 
 [[permission.rules]]
 decision = "deny"
-pattern = "Read(/*)"
-reason = "Absolute paths outside the working directory are disabled"
+pattern = "Read(/**)"
+reason = "Absolute paths are disabled; use repository-relative paths"
 
 [[permission.rules]]
 decision = "deny"
-pattern = "Write(/*)"
-reason = "Absolute paths outside the working directory are disabled"
+pattern = "Write(/**)"
+reason = "Absolute paths are disabled; use repository-relative paths"
 
 [[permission.rules]]
 decision = "deny"
-pattern = "Edit(/*)"
-reason = "Absolute paths outside the working directory are disabled"
+pattern = "Edit(/**)"
+reason = "Absolute paths are disabled; use repository-relative paths"
 
 [[permission.rules]]
 decision = "deny"
-pattern = "Read(../*)"
+pattern = "Grep(/**)"
+reason = "Absolute paths are disabled; use repository-relative paths"
+
+[[permission.rules]]
+decision = "deny"
+pattern = "Glob(/**)"
+reason = "Absolute paths are disabled; use repository-relative paths"
+
+[[permission.rules]]
+decision = "deny"
+pattern = "Read(**/../**)"
 reason = "Parent-directory traversal is disabled"
 
 [[permission.rules]]
 decision = "deny"
-pattern = "Write(../*)"
+pattern = "Write(**/../**)"
 reason = "Parent-directory traversal is disabled"
 
 [[permission.rules]]
 decision = "deny"
-pattern = "Edit(../*)"
+pattern = "Edit(**/../**)"
 reason = "Parent-directory traversal is disabled"
 
 [[permission.rules]]
 decision = "deny"
-pattern = "Read(*../*)"
-reason = "Nested parent-directory traversal is disabled"
+pattern = "Grep(**/../**)"
+reason = "Parent-directory traversal is disabled"
 
 [[permission.rules]]
 decision = "deny"
-pattern = "Write(*../*)"
-reason = "Nested parent-directory traversal is disabled"
+pattern = "Glob(**/../**)"
+reason = "Parent-directory traversal is disabled"
 
 [[permission.rules]]
 decision = "deny"
-pattern = "Edit(*../*)"
-reason = "Nested parent-directory traversal is disabled"
-
-[[permission.rules]]
-decision = "deny"
-pattern = "Read(~/*)"
+pattern = "Read(~/**)"
 reason = "Home-directory paths are disabled"
 
 [[permission.rules]]
 decision = "deny"
-pattern = "Write(~/*)"
+pattern = "Write(~/**)"
 reason = "Home-directory paths are disabled"
 
 [[permission.rules]]
 decision = "deny"
-pattern = "Edit(~/*)"
+pattern = "Edit(~/**)"
+reason = "Home-directory paths are disabled"
+
+[[permission.rules]]
+decision = "deny"
+pattern = "Grep(~/**)"
+reason = "Home-directory paths are disabled"
+
+[[permission.rules]]
+decision = "deny"
+pattern = "Glob(~/**)"
 reason = "Home-directory paths are disabled"
