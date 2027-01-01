@@ -255,6 +255,9 @@ def test_key_matching_is_exact_and_dictionary_keys_are_unchanged():
         "2026-12-16T16:00:00Z",
         "run_01J6X7M8V0K2N4P6Q8R0T2W4Y6",
         "/home/user/project/src/file.py",
+        "/home/u/task-management-service/main.py",
+        "/tmp/disk-usage-report-2026/log.txt",
+        "runs/risk-assessment-notes/raw-events.jsonl#L3",
         "runs/x/raw-events.jsonl#L3",
         "<REDACTED_KEY>",
         "<REDACTED_EMAIL>",
@@ -384,6 +387,36 @@ def test_escaped_json_string_assignments_are_redacted(name, category):
     assert result == rf'{{\"{name}\": [REDACTED:{category}]}}'
 
 
+@pytest.mark.parametrize(
+    ("name", "category"), [("api_key", "api_key"), ("password", "secret")]
+)
+def test_escaped_json_assignment_preserves_adjacent_fields(name, category):
+    source = rf'{{\"{name}\": \"REALSECRET\", \"model\": \"k2\", \"path\": \"/a\"}}'
+
+    result = redact_text(source)
+
+    assert "REALSECRET" not in result
+    assert result == (
+        rf'{{\"{name}\": [REDACTED:{category}], \"model\": \"k2\", \"path\": \"/a\"}}'
+    )
+
+
+@pytest.mark.parametrize("prefix", [r"x\n", r"x\t", r"x\r"])
+def test_password_after_escaped_whitespace_is_redacted(prefix):
+    result = redact_text(f"{prefix}password=REALSECRET")
+
+    assert "REALSECRET" not in result
+    assert result == f"{prefix}password=[REDACTED:secret]"
+
+
+@pytest.mark.parametrize("prefix", [r"x\n", r"x\t", r"x\r"])
+def test_bearer_after_escaped_whitespace_is_redacted(prefix):
+    result = redact_text(f"{prefix}Bearer REALSECRET")
+
+    assert "REALSECRET" not in result
+    assert result == f"{prefix}Bearer [REDACTED:bearer_token]"
+
+
 @pytest.mark.parametrize("prefix", [r"x\n", r"x\t"])
 def test_sk_key_after_escaped_whitespace_is_redacted(prefix):
     secret = "sk-abcdefghijklmnop"
@@ -416,8 +449,21 @@ def test_adjacent_emails_are_both_redacted():
     assert result == "[REDACTED:email],[REDACTED:email]"
 
 
+def test_overlapping_email_matches_are_idempotent():
+    result = redact_text("a@b.coapi_keya@b.co")
+
+    assert result == "[REDACTED:email][REDACTED:email]"
+    assert redact_text(result) == result
+
+
 def test_long_non_email_input_is_returned_unchanged():
     text = "a" * 40_000
+
+    assert redact_text(text) == text
+
+
+def test_repeated_jwt_prefix_is_returned_unchanged():
+    text = "eyJ-" * 20_000
 
     assert redact_text(text) == text
 

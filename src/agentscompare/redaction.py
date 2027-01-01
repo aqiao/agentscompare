@@ -17,19 +17,22 @@ _PRIVATE_KEY_RE = re.compile(
     re.DOTALL,
 )
 _BEARER_RE = re.compile(
-    r"\b(?P<scheme>Bearer[ \t]+)(?P<token>[^\s\"',;\\]+)", re.IGNORECASE
+    r"(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))"
+    r"(?P<scheme>Bearer[ \t]+)(?P<token>[^\s\"',;\\]+)",
+    re.IGNORECASE,
 )
 _COOKIE_RE = re.compile(
-    r"\b(?P<header>Cookie|Set-Cookie)(?P<separator>[ \t]*:[ \t]*)(?P<value>[^\r\n]+)",
+    r"(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))"
+    r"(?P<header>Cookie|Set-Cookie)(?P<separator>[ \t]*:[ \t]*)(?P<value>[^\r\n]+)",
     re.IGNORECASE,
 )
 _API_KEY_ASSIGNMENT_RE = re.compile(
-    r"(?<![A-Za-z0-9_])"
+    r"(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))"
     r"(?P<name>x-api-key|api[_-]?key|[A-Za-z0-9]+(?:_[A-Za-z0-9]+)*_API_KEY)"
     r"(?P<key_quote>(?:\\[\"']|[\"'])?)"
     r"(?P<separator>[ \t]*[:=][ \t]*)"
     r"(?P<value>"
-    r"\\\"(?:\\.|[^\\\"\r\n])*\\\""
+    r"\\\"(?:(?!\\\")[^\r\n])*\\\""
     r"|\"(?:\\.|[^\"\\\r\n])*\""
     r"|'(?:\\.|[^'\\\r\n])*'"
     r"|\[REDACTED:(?:api_key|bearer_token|cookie|secret|email)\]"
@@ -37,14 +40,16 @@ _API_KEY_ASSIGNMENT_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
-_SK_API_KEY_RE = re.compile(r"sk-[A-Za-z0-9_-]{16,}")
+_SK_API_KEY_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))sk-[A-Za-z0-9_-]{16,}"
+)
 _SECRET_ASSIGNMENT_RE = re.compile(
-    r"(?<![A-Za-z0-9_])"
+    r"(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))"
     r"(?P<name>access_token|refresh_token|auth_token|client_secret|password|secret)"
     r"(?P<key_quote>(?:\\[\"']|[\"'])?)"
     r"(?P<separator>[ \t]*[:=][ \t]*)"
     r"(?P<value>"
-    r"\\\"(?:\\.|[^\\\"\r\n])*\\\""
+    r"\\\"(?:(?!\\\")[^\r\n])*\\\""
     r"|\"(?:\\.|[^\"\\\r\n])*\""
     r"|'(?:\\.|[^'\\\r\n])*'"
     r"|\[REDACTED:(?:api_key|bearer_token|cookie|secret|email)\]"
@@ -52,17 +57,26 @@ _SECRET_ASSIGNMENT_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
-_AWS_ACCESS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
+_AWS_ACCESS_KEY_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))(?:AKIA|ASIA)[0-9A-Z]{16}\b"
+)
 _GITHUB_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?:"
+    r"(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))(?:"
     r"gh[pousr]_[A-Za-z0-9]{36,}(?![A-Za-z0-9])"
     r"|github_pat_[A-Za-z0-9_]{22,}(?![A-Za-z0-9_])"
     r")"
 )
-_SLACK_TOKEN_RE = re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9-])")
-_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?![A-Za-z0-9_-])")
+_SLACK_TOKEN_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))"
+    r"xox[abprs]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9-])"
+)
+_JWT_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9_-])|(?<=\\[nrt]))"
+    r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?![A-Za-z0-9_-])"
+)
 _EMAIL_RE = re.compile(
-    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
+    r"(?:(?<![A-Za-z0-9._%+-])|(?<=\\[nrt]))"
+    r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
 )
 _PLACEHOLDER_RE = re.compile(
     r"(\[REDACTED:(?:api_key|bearer_token|cookie|secret|email)\]|"
@@ -127,7 +141,11 @@ def _redact_text(text: str) -> str:
     text = _GITHUB_TOKEN_RE.sub("[REDACTED:secret]", text)
     text = _SLACK_TOKEN_RE.sub("[REDACTED:secret]", text)
     text = _JWT_RE.sub("[REDACTED:secret]", text)
-    return _EMAIL_RE.sub("[REDACTED:email]", text)
+    while True:
+        redacted = _EMAIL_RE.sub("[REDACTED:email]", text)
+        if redacted == text:
+            return text
+        text = redacted
 
 
 def redact_text(text: str) -> str:
