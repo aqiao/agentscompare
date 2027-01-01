@@ -165,7 +165,7 @@ def handle_failed_issue(
 ) -> str:
     now = time.time() if now is None else now
     key = str(number)
-    if str(error or "").startswith(("BUDGET_EXCEEDED", "FATAL_")):
+    if str(error or "").startswith(("BUDGET_EXCEEDED", "FATAL_", "NO_PROGRESS")):
         report_once(
             repo,
             number,

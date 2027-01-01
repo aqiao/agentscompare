@@ -290,9 +290,7 @@ def test_create_local_release_preserves_previous_version(tmp_path):
 
 def test_create_local_release_syntax_error_keeps_current_and_cleans_tmp(tmp_path):
     release_root = tmp_path / "releases"
-    fleet.create_local_release(
-        release_root, {"fleet_scheduler.py": b"print('R1')\n"}, "R1"
-    )
+    fleet.create_local_release(release_root, {"fleet_scheduler.py": b"print('R1')\n"}, "R1")
 
     with pytest.raises(SyntaxError):
         fleet.create_local_release(
@@ -350,9 +348,7 @@ def test_create_local_release_cleanup_preserves_rolled_back_current(tmp_path, mo
 
     monkeypatch.setattr(fleet.os, "replace", rollback_after_activation)
 
-    fleet.create_local_release(
-        release_root, {"fleet_scheduler.py": b"print('R3')\n"}, "R3", keep=3
-    )
+    fleet.create_local_release(release_root, {"fleet_scheduler.py": b"print('R3')\n"}, "R3", keep=3)
 
     assert os.readlink(release_root / "current") == "R0"
     assert (release_root / "R0").is_dir()
@@ -413,9 +409,7 @@ def test_runtime_script_command_uses_resolved_module_path():
     assert fleet.runtime_script_command() == str(Path(fleet.__file__).resolve())
 
 
-def test_runtime_script_command_stays_on_version_loaded_through_symlink(
-    tmp_path, monkeypatch
-):
+def test_runtime_script_command_stays_on_version_loaded_through_symlink(tmp_path, monkeypatch):
     first_dir = tmp_path / "R1"
     second_dir = tmp_path / "R2"
     for release_dir in (first_dir, second_dir):
@@ -518,9 +512,7 @@ def prepare_run_task_test(monkeypatch):
     monkeypatch.setattr(fleet, "check_issue_budget", lambda *args: None)
     monkeypatch.setattr(fleet, "ssh_to_role", lambda config, role: ["ssh", role])
     monkeypatch.setattr(fleet, "remote_script", lambda *args: mutable_script)
-    monkeypatch.setattr(
-        fleet, "run_program_stage", lambda stage, function, on_incident: function()
-    )
+    monkeypatch.setattr(fleet, "run_program_stage", lambda stage, function, on_incident: function())
     return mutable_script
 
 
@@ -587,8 +579,8 @@ def prepare_deploy_test(monkeypatch, tmp_path, returncode=0):
 
 
 def release_bootstrap(command):
-    prefix = 'python3.12 -c "import base64;exec(base64.b64decode(\''
-    suffix = '\'))"'
+    prefix = "python3.12 -c \"import base64;exec(base64.b64decode('"
+    suffix = "'))\""
     assert command.startswith(prefix)
     assert command.endswith(suffix)
     return base64.b64decode(command[len(prefix) : -len(suffix)]).decode()
@@ -628,9 +620,7 @@ def test_deploy_publishes_release_payload_without_overwriting_legacy_scripts(
     assert capsys.readouterr().out.strip() == f"deployed backend {payload['release_id']}"
 
 
-def test_deploy_bootstrap_installs_release_and_replaces_legacy_files(
-    monkeypatch, tmp_path
-):
+def test_deploy_bootstrap_installs_release_and_replaces_legacy_files(monkeypatch, tmp_path):
     config, config_path, calls = prepare_deploy_test(monkeypatch, tmp_path)
     fleet.deploy(config, str(config_path), roles=["backend"])
     release_call = calls[0]
@@ -667,3 +657,13 @@ def test_deploy_raises_remote_stderr(monkeypatch, tmp_path):
         fleet.deploy(config, str(config_path), roles=["backend"])
 
     assert len(calls) == 1
+
+
+def test_extract_json_finds_embedded_object_before_non_json_block():
+    body = {"tasks": [{"id": "x", "role": "backend"}], "note": "第一行\n第二行"}
+    raw_json = json.dumps(body, ensure_ascii=False).replace("\\n", "\n")
+    text = f"前言\n```json\n{raw_json}\n```\n补充说明：\n```text\n这里只是示例输出而非 JSON\n```\n"
+
+    parsed = fleet.extract_json(text, "tasks")
+
+    assert parsed["tasks"][0]["id"] == "x"
