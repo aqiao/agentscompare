@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import io
 import sys
 from dataclasses import asdict
 from pathlib import Path
@@ -19,6 +20,7 @@ from agentscompare.metering import collect_run_usage
 from agentscompare.output import emit_error, emit_ok
 from agentscompare.pricebook import load_price_book
 from agentscompare.projects import register_project
+from agentscompare.redaction import redact_text, redact_value
 from agentscompare.specs import check_spec
 from agentscompare.tasks import (
     approve_task,
@@ -69,7 +71,7 @@ def _emit_data(ctx: typer.Context, data: dict) -> None:
     if ctx.obj["json"]:
         emit_ok(data)
     else:
-        for key, value in data.items():
+        for key, value in redact_value(data).items():
             typer.echo(f"{key}: {value}")
 
 
@@ -220,8 +222,9 @@ def _fail(
     if json_mode:
         emit_error(code, message, details)
     else:
-        print(f"错误 [{code}]: {message}", file=sys.stderr)
-        for issue in (details or {}).get("issues", []):
+        print(f"错误 [{code}]: {redact_text(message)}", file=sys.stderr)
+        redacted_details = redact_value(details or {})
+        for issue in redacted_details.get("issues", []):
             print(f"  - {issue['path']}: {issue['message']}", file=sys.stderr)
     sys.exit(exit_code)
 
@@ -250,7 +253,9 @@ def main() -> None:
         if _is_click_error(exc):
             if json_mode:
                 _fail(json_mode, "usage_error", exc.format_message(), exc.exit_code)
-            exc.show()
+            buf = io.StringIO()
+            exc.show(file=buf)
+            sys.stderr.write(redact_text(buf.getvalue()))
             sys.exit(exc.exit_code)
         if not json_mode:
             raise

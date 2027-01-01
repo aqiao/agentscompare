@@ -10,16 +10,18 @@ import json
 import sys
 from typing import Any
 
+from agentscompare.redaction import redact_value
+
 
 def emit_ok(data: dict[str, Any]) -> None:
-    _write({"ok": True, "data": data})
+    _write(redact_value({"ok": True, "data": data}))
 
 
 def emit_error(code: str, message: str, details: dict[str, Any] | None = None) -> None:
     error: dict[str, Any] = {"code": code, "message": message}
     if details is not None:
         error["details"] = details
-    _write({"ok": False, "error": error})
+    _write(redact_value({"ok": False, "error": error}))
 
 
 def _write(payload: dict[str, Any]) -> None:
