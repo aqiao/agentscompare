@@ -312,6 +312,8 @@ def main() -> int:
     parser.add_argument("--plan", type=Path, default=DEFAULT_PLAN)
     parser.add_argument("--milestone", default="Phase A")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--strict-plan-lint", action="store_true")
+    parser.add_argument("--no-plan-lint", action="store_true")
     args = parser.parse_args()
 
     plan_path = args.plan.resolve()
@@ -323,6 +325,21 @@ def main() -> int:
     for item in items:
         if not item.acceptance:
             print(f"{item.id} has no acceptance checks", file=sys.stderr)
+            return 1
+    if args.no_plan_lint:
+        print("warning: plan lint skipped (--no-plan-lint)", file=sys.stderr)
+    else:
+        import plan_lint
+
+        findings = plan_lint.lint_plan(plan_path, strict=args.strict_plan_lint)
+        for finding in findings:
+            if finding.severity == "warning":
+                print(plan_lint.format_finding(finding), file=sys.stderr)
+        errors = [finding for finding in findings if finding.severity == "error"]
+        if errors:
+            for finding in errors:
+                print(plan_lint.format_finding(finding), file=sys.stderr)
+            print(f"plan lint failed: {len(errors)} error(s)", file=sys.stderr)
             return 1
     known = [item.id for item in items]
     print(f"parsed {len(items)} items, "
