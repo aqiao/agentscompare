@@ -197,6 +197,43 @@ def test_verify_red_green_requires_a_regression_test(tmp_path: Path) -> None:
     assert "未新增回归测试" in fleet_red_green.format_agent_feedback(result)
 
 
+def test_verify_red_green_rejects_candidate_test_symlink(tmp_path: Path) -> None:
+    repo_dir, base_ref, _ = _make_repository(tmp_path)
+    test_path = repo_dir / "tests" / "test_calculator.py"
+    test_path.unlink()
+    (repo_dir / "tests" / "helper.py").write_text(
+        "def test_true():\n    assert True\n",
+        encoding="utf-8",
+    )
+    test_path.symlink_to("helper.py")
+    _git(repo_dir, "add", ".")
+    _git(repo_dir, "commit", "-m", "replace regression test with symlink")
+    head_ref = _git(repo_dir, "rev-parse", "HEAD")
+    work_root = _make_work_root(tmp_path)
+
+    def runner(command: str, cwd: Path, timeout: int) -> dict:
+        raise AssertionError("runner must not be called")
+
+    result = fleet_red_green.verify_red_green(
+        repo_dir,
+        base_ref,
+        head_ref,
+        TEST_COMMAND,
+        FULL_TEST_COMMAND,
+        work_root,
+        ["src/calculator.py", "tests/test_calculator.py"],
+        command_runner=runner,
+    )
+
+    assert result["passed"] is False
+    assert result["reason"] == "NO_REGRESSION_TEST"
+    assert result["test_files"] == []
+    assert result["base_exit_code"] is None
+    assert result["head_exit_code"] is None
+    assert result["full_suite_exit_code"] is None
+    _assert_cleaned_up(repo_dir, work_root)
+
+
 def test_verify_red_green_does_not_follow_base_worktree_symlink(tmp_path: Path) -> None:
     repo_dir, base_ref, head_ref = _make_repository(tmp_path)
     work_root = _make_work_root(tmp_path)

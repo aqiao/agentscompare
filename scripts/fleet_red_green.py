@@ -170,16 +170,20 @@ def verify_red_green(
         check=True,
         capture_output=True,
     )
-    test_files = [
-        path
-        for path in test_files
-        if subprocess.run(
-            ["git", "-C", str(repo_dir), "cat-file", "-e", f"{head_ref}:{path}"],
-            check=False,
+    existing_test_files = []
+    for path in test_files:
+        tree_entry = subprocess.run(
+            ["git", "-C", str(repo_dir), "ls-tree", "-z", head_ref, "--", path],
+            check=True,
             capture_output=True,
-        ).returncode
-        == 0
-    ]
+        ).stdout
+        if not tree_entry:
+            continue
+        mode = tree_entry.split(b" ", 1)[0]
+        if mode not in {b"100644", b"100755"}:
+            return _empty_result([])
+        existing_test_files.append(path)
+    test_files = existing_test_files
     result = _empty_result(test_files)
     if not test_files:
         return result
