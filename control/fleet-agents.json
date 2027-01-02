@@ -62,5 +62,16 @@
       "approval_github_user": "jjhe369",
       "approval_token_file": "/home/ec2-user/.config/agentscompare/reviewer-approval.pat"
     }
+  },
+  "credit_alerts": {
+    "enabled": true,
+    "kiro_credits_per_session": 5.0,
+    "kimi_tokens_per_session": 500000,
+    "cooldown_seconds": 1800,
+    "per_role_overrides": {},
+    "github_enabled": true,
+    "webhook_secret_ref": "",
+    "webhook_platform": "wecom",
+    "pat_expiry_enabled": true
   }
 }
