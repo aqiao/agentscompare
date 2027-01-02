@@ -50,7 +50,11 @@ def _git(repo_dir: Path, *args: str) -> str:
     return completed.stdout.strip()
 
 
-def _make_repository(tmp_path: Path, test_content: str = REGRESSION_TEST) -> tuple[Path, str, str]:
+def _make_repository(
+    tmp_path: Path,
+    test_content: str = REGRESSION_TEST,
+    base_test_symlink: Path | None = None,
+) -> tuple[Path, str, str]:
     repo_dir = tmp_path / "repo"
     repo_dir.mkdir()
     _git(repo_dir, "init", "-b", "main")
@@ -65,6 +69,9 @@ def _make_repository(tmp_path: Path, test_content: str = REGRESSION_TEST) -> tup
         "def double(value):\n    return value + 1\n",
         encoding="utf-8",
     )
+    test_path = repo_dir / "tests" / "test_calculator.py"
+    if base_test_symlink is not None:
+        test_path.symlink_to(base_test_symlink)
     _git(repo_dir, "add", ".")
     _git(repo_dir, "commit", "-m", "base with bug")
     base_ref = _git(repo_dir, "rev-parse", "HEAD")
@@ -73,7 +80,9 @@ def _make_repository(tmp_path: Path, test_content: str = REGRESSION_TEST) -> tup
         "def double(value):\n    return value * 2\n",
         encoding="utf-8",
     )
-    (repo_dir / "tests" / "test_calculator.py").write_text(test_content, encoding="utf-8")
+    if test_path.is_symlink():
+        test_path.unlink()
+    test_path.write_text(test_content, encoding="utf-8")
     _git(repo_dir, "add", ".")
     _git(repo_dir, "commit", "-m", "fix with regression test")
     head_ref = _git(repo_dir, "rev-parse", "HEAD")
@@ -186,6 +195,103 @@ def test_verify_red_green_requires_a_regression_test(tmp_path: Path) -> None:
     }
     _assert_cleaned_up(repo_dir, work_root)
     assert "未新增回归测试" in fleet_red_green.format_agent_feedback(result)
+
+
+def test_verify_red_green_does_not_follow_base_worktree_symlink(tmp_path: Path) -> None:
+    repo_dir, base_ref, head_ref = _make_repository(tmp_path)
+    work_root = _make_work_root(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    precious = outside / "precious.txt"
+    precious.write_text("keep me", encoding="utf-8")
+    (work_root / "base-ws").symlink_to(outside, target_is_directory=True)
+    responses = iter(
+        [
+            {"exit_code": 1, "output_tail": "red failure"},
+            {"exit_code": 0, "output_tail": "green passed"},
+            {"exit_code": 0, "output_tail": "full passed"},
+        ]
+    )
+
+    def runner(command: str, cwd: Path, timeout: int) -> dict:
+        return next(responses)
+
+    result = fleet_red_green.verify_red_green(
+        repo_dir,
+        base_ref,
+        head_ref,
+        TEST_COMMAND,
+        FULL_TEST_COMMAND,
+        work_root,
+        ["tests/test_calculator.py"],
+        command_runner=runner,
+    )
+
+    assert result["passed"] is True
+    assert precious.read_text(encoding="utf-8") == "keep me"
+    _assert_cleaned_up(repo_dir, work_root)
+
+
+def test_verify_red_green_replaces_candidate_test_symlink(tmp_path: Path) -> None:
+    outside_test = tmp_path / "outside_test.py"
+    original_content = "do not overwrite\n"
+    outside_test.write_text(original_content, encoding="utf-8")
+    repo_dir, base_ref, head_ref = _make_repository(tmp_path, base_test_symlink=outside_test)
+    work_root = _make_work_root(tmp_path)
+    responses = iter(
+        [
+            {"exit_code": 1, "output_tail": "red failure"},
+            {"exit_code": 0, "output_tail": "green passed"},
+            {"exit_code": 0, "output_tail": "full passed"},
+        ]
+    )
+
+    def runner(command: str, cwd: Path, timeout: int) -> dict:
+        if cwd.name == "base-ws":
+            candidate_test = cwd / "tests" / "test_calculator.py"
+            assert not candidate_test.is_symlink()
+            assert candidate_test.read_text(encoding="utf-8") == REGRESSION_TEST
+        return next(responses)
+
+    result = fleet_red_green.verify_red_green(
+        repo_dir,
+        base_ref,
+        head_ref,
+        TEST_COMMAND,
+        FULL_TEST_COMMAND,
+        work_root,
+        ["tests/test_calculator.py"],
+        command_runner=runner,
+    )
+
+    assert result["passed"] is True
+    assert outside_test.read_text(encoding="utf-8") == original_content
+    _assert_cleaned_up(repo_dir, work_root)
+
+
+def test_verify_red_green_cleans_up_when_worktree_hook_fails(tmp_path: Path) -> None:
+    repo_dir, base_ref, head_ref = _make_repository(tmp_path)
+    work_root = _make_work_root(tmp_path)
+    hook = repo_dir / ".git" / "hooks" / "post-checkout"
+    hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    hook.chmod(0o755)
+
+    def runner(command: str, cwd: Path, timeout: int) -> dict:
+        raise AssertionError("runner must not be called")
+
+    with pytest.raises(subprocess.CalledProcessError):
+        fleet_red_green.verify_red_green(
+            repo_dir,
+            base_ref,
+            head_ref,
+            TEST_COMMAND,
+            FULL_TEST_COMMAND,
+            work_root,
+            ["tests/test_calculator.py"],
+            command_runner=runner,
+        )
+
+    _assert_cleaned_up(repo_dir, work_root)
 
 
 def test_verify_red_green_reports_green_failure_with_mock_runner(tmp_path: Path) -> None:

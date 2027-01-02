@@ -90,22 +90,26 @@ def prepare_detached_worktree(repo_dir: Path, ref: str, dest_dir: Path) -> Path:
 
 def remove_worktree(repo_dir: Path, worktree_dir: Path) -> None:
     repo_dir = Path(repo_dir).resolve()
-    worktree_dir = Path(worktree_dir).resolve()
-    subprocess.run(
-        [
-            "git",
-            "-C",
-            str(repo_dir),
-            "worktree",
-            "remove",
-            "--force",
-            str(worktree_dir),
-        ],
-        check=False,
-        capture_output=True,
-    )
-    if worktree_dir.exists():
-        shutil.rmtree(worktree_dir, ignore_errors=True)
+    worktree_dir = Path(worktree_dir)
+    if worktree_dir.is_symlink():
+        worktree_dir.unlink(missing_ok=True)
+    else:
+        worktree_dir = worktree_dir.resolve()
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo_dir),
+                "worktree",
+                "remove",
+                "--force",
+                str(worktree_dir),
+            ],
+            check=False,
+            capture_output=True,
+        )
+        if worktree_dir.exists():
+            shutil.rmtree(worktree_dir, ignore_errors=True)
     subprocess.run(
         ["git", "-C", str(repo_dir), "worktree", "prune"],
         check=False,
@@ -186,8 +190,9 @@ def verify_red_green(
     created_worktrees: list[Path] = []
 
     try:
-        _prepare_clean_worktree(repo_dir, base_ref, base_ws)
         created_worktrees.append(base_ws)
+        _prepare_clean_worktree(repo_dir, base_ref, base_ws)
+        base_root = base_ws.resolve()
         for test_file in test_files:
             file_content = subprocess.run(
                 ["git", "-C", str(repo_dir), "show", f"{head_ref}:{test_file}"],
@@ -195,7 +200,12 @@ def verify_red_green(
                 capture_output=True,
             ).stdout
             destination = base_ws / test_file
+            destination_parent = destination.parent.resolve()
+            if not destination_parent.is_relative_to(base_root):
+                raise RuntimeError(f"测试文件路径越出 base 工作区：{test_file}")
             destination.parent.mkdir(parents=True, exist_ok=True)
+            if destination.is_symlink():
+                destination.unlink()
             destination.write_bytes(file_content)
 
         base_result = runner(test_command, base_ws, timeout)
@@ -205,8 +215,8 @@ def verify_red_green(
             result["reason"] = "RED_TEST_PASSED_ON_BASE"
             return result
 
-        _prepare_clean_worktree(repo_dir, head_ref, head_ws)
         created_worktrees.append(head_ws)
+        _prepare_clean_worktree(repo_dir, head_ref, head_ws)
         head_result = runner(test_command, head_ws, timeout)
         result["head_exit_code"] = head_result["exit_code"]
         result["head_output_tail"] = head_result["output_tail"]
