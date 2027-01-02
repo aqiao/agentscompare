@@ -600,6 +600,8 @@ def test_deploy_publishes_release_payload_without_overwriting_legacy_scripts(
     expected_files = {
         "fleet_scheduler.py": SCRIPT.read_bytes(),
         "fleet_recovery.py": SCRIPT.with_name("fleet_recovery.py").read_bytes(),
+        "fleet_credit_monitor.py": SCRIPT.with_name("fleet_credit_monitor.py").read_bytes(),
+        "fleet_alert_delivery.py": SCRIPT.with_name("fleet_alert_delivery.py").read_bytes(),
     }
     rules_path = SCRIPT.with_name("fleet-operating-rules.md")
     if rules_path.exists():
@@ -667,3 +669,86 @@ def test_extract_json_finds_embedded_object_before_non_json_block():
     parsed = fleet.extract_json(text, "tasks")
 
     assert parsed["tasks"][0]["id"] == "x"
+
+
+def test_read_kimi_session_usage_reads_wire_jsonl_without_double_count(tmp_path):
+    session_id = "11111111-2222-4333-8444-555555555555"
+    sessions_root = tmp_path / "sessions"
+    wire_dir = sessions_root / "ws123" / session_id / "agents" / "main"
+    wire_dir.mkdir(parents=True)
+    fixture = Path("tests/fixtures/kimi/2.11.1/session-write-file.jsonl").read_text()
+    (wire_dir / "wire.jsonl").write_text(fixture)
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    (workspace / "implementation.jsonl").write_text(
+        f'{{"role":"meta","type":"session.resume_hint","session_id":"{session_id}"}}\n'
+    )
+
+    usage = fleet.read_kimi_session_usage(workspace, sessions_root=sessions_root)
+
+    assert usage["records_count"] == 2
+    assert usage["input_tokens"] > 0
+    assert usage["output_tokens"] > 0
+    assert usage["session_id"] == session_id
+
+
+def test_parse_pat_expiration_header_formats():
+    headers = (
+        "HTTP/2.0 200 OK\r\nGithub-Authentication-Token-Expiration: 2027-01-30 09:33:11 UTC\r\n"
+    )
+    assert fleet.parse_pat_expiration_header(headers) == "2027-01-30T09:33:11+00:00"
+    assert fleet.parse_pat_expiration_header("HTTP/2.0 200 OK\r\n") is None
+
+
+def test_emit_credit_alerts_end_to_end_with_mock_github(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_gh_runner(arguments, input_json=None):
+        calls.append((arguments, input_json))
+        joined = " ".join(arguments)
+        if arguments[:1] == ["api"] and joined.count("-X") == 0:
+            return 0, '[{"number": 999, "title": "[Bot Alerts] 模型与运行告警"}]'
+        return 0, '{"id": 1}'
+
+    monkeypatch.setattr(fleet, "_alert_gh_runner", fake_gh_runner)
+    config = {
+        "repository": "owner/repo",
+        "alerts_db_path": str(tmp_path / "alerts.db"),
+        "credit_alerts": {
+            "enabled": True,
+            "kiro_credits_per_session": 5.0,
+            "cooldown_seconds": 1800,
+        },
+    }
+
+    high_usage = {"credits": 10.55, "elapsed_seconds": 186}
+    result = fleet.emit_credit_alerts(
+        config, high_usage, "controller", "decompose", issue_number=7, task_id="t1"
+    )
+    assert result["processed"] == 1
+    comment_calls = [c for c in calls if "comments" in " ".join(c[0])]
+    assert len(comment_calls) == 1
+    body_sent = json.loads(comment_calls[0][1])["body"]
+    assert "10.55" in body_sent
+    assert "Issue #7" in body_sent
+
+    import sqlite3
+
+    conn = sqlite3.connect(tmp_path / "alerts.db")
+    rows = conn.execute(
+        "SELECT issue_number, task_id, delivery_status, body FROM alerts"
+    ).fetchall()
+    conn.close()
+    assert len(rows) == 1
+    assert rows[0][0] == 7 and rows[0][1] == "t1"
+    assert rows[0][2] == "delivered"
+
+    # Same dedupe key inside cooldown must be suppressed.
+    repeat = fleet.emit_credit_alerts(
+        config, high_usage, "controller", "decompose", issue_number=7, task_id="t1"
+    )
+    assert repeat.get("processed") == 0
+
+    # Below threshold never alerts.
+    low = fleet.emit_credit_alerts(config, {"credits": 3.2}, "reviewer", "review", issue_number=7)
+    assert low.get("processed") == 0

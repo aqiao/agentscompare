@@ -21,6 +21,8 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fleet_alert_delivery  # noqa: E402
+import fleet_credit_monitor  # noqa: E402
 import fleet_recovery  # noqa: E402
 
 ROLES = {"frontend", "backend"}
@@ -724,6 +726,192 @@ def prepare_context_repo(config: dict[str, Any], issue_number: int) -> Path:
     return repo_dir
 
 
+DEFAULT_CREDIT_ALERT_THRESHOLDS = {
+    "kiro_credits_per_session": 5.0,
+    "kimi_tokens_per_session": 500000,
+}
+
+
+def _alert_gh_runner(args: list[str], input_json: str | None = None) -> tuple[int, str]:
+    gh_bin = "/usr/local/bin/gh" if Path("/usr/local/bin/gh").exists() else "gh"
+    completed = subprocess.run(
+        [gh_bin, *args],
+        input=input_json,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    return completed.returncode, completed.stdout
+
+
+def _alerts_db_path(config: dict[str, Any]) -> Path:
+    override = config.get("alerts_db_path")
+    return Path(override) if override else Path.home() / ".local/share/agentscompare-fleet/state.db"
+
+
+def emit_credit_alerts(
+    config: dict[str, Any],
+    usage: dict[str, Any],
+    role: str,
+    stage: str,
+    issue_number: int | None = None,
+    task_id: str | None = None,
+) -> dict[str, Any]:
+    try:
+        cfg = config.get("credit_alerts") or {}
+        if not isinstance(cfg, dict) or not cfg.get("enabled", True):
+            return {"skipped": True, "processed": 0}
+        thresholds: dict[str, Any] = dict(DEFAULT_CREDIT_ALERT_THRESHOLDS)
+        for key in ("kiro_credits_per_session", "kimi_tokens_per_session"):
+            if key in cfg:
+                thresholds[key] = cfg[key]
+        if "per_role_overrides" in cfg:
+            thresholds["per_role_overrides"] = cfg["per_role_overrides"]
+
+        candidates = fleet_credit_monitor.evaluate_session_thresholds(
+            usage, role, stage, thresholds
+        )
+        if not candidates:
+            return {"processed": 0, "alerts": 0}
+
+        context_label = []
+        if issue_number is not None:
+            context_label.append(f"Issue #{issue_number}")
+        if task_id:
+            context_label.append(f"Task `{task_id}`")
+        where = "（" + "，".join(context_label) + "）" if context_label else ""
+        for alert in candidates:
+            alert["issue_number"] = issue_number
+            alert["task_id"] = task_id
+            actual = alert.get("actual")
+            threshold = alert.get("threshold")
+            if alert.get("alert_type") == "session_credit_exceeded":
+                summary = (
+                    f"角色 `{role}` 阶段 `{stage}` 单次会话消耗 **{actual:.2f} credits**，"
+                    f"超过阈值 {threshold:.2f} credits（{alert.get('ratio')}x）{where}。"
+                )
+            else:
+                summary = (
+                    f"角色 `{role}` 阶段 `{stage}` 单次会话消耗 **{int(actual):,} tokens**，"
+                    f"超过阈值 {int(threshold):,} tokens（{alert.get('ratio')}x）{where}。"
+                )
+            elapsed = (alert.get("metrics") or {}).get("elapsed_seconds")
+            if elapsed is not None:
+                summary += f" 耗时 {elapsed} 秒。"
+            alert["title"] = summary[:200]
+            alert["body"] = summary
+
+        db_path = _alerts_db_path(config)
+        cooldown = float(cfg.get("cooldown_seconds", 1800.0))
+        if cooldown > 0:
+            candidates = fleet_alert_delivery.filter_alerts_by_db_cooldown(
+                db_path, candidates, time.time(), cooldown
+            )
+        if not candidates:
+            return {"processed": 0, "suppressed_by_cooldown": True}
+
+        markdown_body = fleet_credit_monitor.format_session_alerts_markdown(
+            candidates,
+            {"issue_number": issue_number, "task_id": task_id},
+        )
+        repo = config.get("repository") if cfg.get("github_enabled", True) else None
+        result = fleet_alert_delivery.process_alerts_batch(
+            db_path,
+            markdown_body,
+            candidates,
+            repo=repo,
+            webhook_secret_ref=str(cfg.get("webhook_secret_ref") or ""),
+            webhook_platform=str(cfg.get("webhook_platform") or "wecom"),
+            gh_runner=_alert_gh_runner,
+        )
+        return result
+    except Exception as error:
+        return {"processed": 0, "error": str(error)[:300]}
+
+
+def read_kimi_session_usage(workspace: Path, sessions_root: Path | None = None) -> dict[str, Any]:
+    stdout_path = workspace / "implementation.jsonl"
+    if not stdout_path.exists():
+        return {"credits": 0.0, "input_tokens": 0, "output_tokens": 0}
+    stdout_text = stdout_path.read_text(encoding="utf-8", errors="replace")
+    session_id = fleet_credit_monitor.extract_kimi_session_id(stdout_text)
+    root = sessions_root if sessions_root is not None else Path.home() / ".kimi-code/sessions"
+    wire_path = None
+    if session_id and root.is_dir():
+        patterns = (
+            f"*/{session_id}/agents/main/wire.jsonl",
+            f"*/{session_id}/wire.jsonl",
+        )
+        for pattern in patterns:
+            matches = sorted(candidate for candidate in root.glob(pattern) if candidate.is_file())
+            if matches:
+                wire_path = matches[0]
+                break
+
+    if wire_path is not None:
+        usage = fleet_credit_monitor.parse_kimi_wire_usage(
+            wire_path.read_text(encoding="utf-8", errors="replace")
+        )
+    else:
+        usage = fleet_recovery.parse_kimi_usage(stdout_text)
+    if session_id:
+        usage["session_id"] = session_id
+    return usage
+
+
+def parse_pat_expiration_header(headers_text: str) -> str | None:
+    match = re.search(
+        r"github-authentication-token-expiration:\s*"
+        r"(\d{4}-\d{2}-\d{2})(?:[ T](\d{2}:\d{2}:\d{2}))?",
+        headers_text or "",
+        re.IGNORECASE,
+    )
+    if not match:
+        return None
+    time_part = match.group(2) or "00:00:00"
+    return f"{match.group(1)}T{time_part}+00:00"
+
+
+def check_pat_expiration(config: dict[str, Any]) -> dict[str, Any]:
+    try:
+        cfg = config.get("credit_alerts") or {}
+        if isinstance(cfg, dict) and not cfg.get("pat_expiry_enabled", True):
+            return {"skipped": True}
+        token_file = config.get("roles", {}).get("reviewer", {}).get("approval_token_file")
+        if not token_file or not Path(token_file).exists():
+            return {"skipped": True}
+        token = Path(token_file).read_text().strip()
+        gh_bin = "/usr/local/bin/gh-real" if Path("/usr/local/bin/gh-real").exists() else "gh"
+        proc = subprocess.run(
+            [gh_bin, "api", "-i", f"repos/{config['repository']}"],
+            env={**os.environ, "GH_TOKEN": token, "GITHUB_TOKEN": token},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return {"error": proc.stderr.strip()[:200]}
+        exp_iso = parse_pat_expiration_header(proc.stdout)
+        alerts = fleet_alert_delivery.pat_expiry_alerts(exp_iso)
+        if not alerts:
+            return {"processed": 0, "expires_at": exp_iso}
+        for alert in alerts:
+            alert["issue_number"] = None
+            alert["task_id"] = None
+        body = "\n\n".join(alert["body"] for alert in alerts)
+        return fleet_alert_delivery.process_alerts_batch(
+            _alerts_db_path(config),
+            body,
+            alerts,
+            repo=config.get("repository"),
+            gh_runner=_alert_gh_runner,
+        )
+    except Exception as error:
+        return {"error": str(error)[:300]}
+
+
 def decompose(config: dict[str, Any], store: Store, issue: dict[str, Any]) -> dict[str, Any]:
     issue_number = issue["number"]
     store.update_issue(issue_number, status="planning", error=None)
@@ -782,18 +970,16 @@ def decompose(config: dict[str, Any], store: Store, issue: dict[str, Any]) -> di
         stderr_path=output_dir / "decompose-stderr.log",
         timeout=int(config["agent_timeout_seconds"]),
     )
-    store.record_budget(
-        issue_number,
-        "controller",
-        {
-            "credits": fleet_recovery.parse_kiro_credits(
-                (output_dir / "decompose-output.txt").read_text(errors="replace")
-                + (output_dir / "decompose-stderr.log").read_text(errors="replace")
-            ),
-            "input_tokens": 0,
-            "output_tokens": 0,
-        },
+    decomp_session_stat = fleet_credit_monitor.parse_kiro_session_credits(
+        (output_dir / "decompose-output.txt").read_text(errors="replace")
+        + (output_dir / "decompose-stderr.log").read_text(errors="replace")
     )
+    decomp_usage = {
+        "credits": decomp_session_stat["credits"],
+        "elapsed_seconds": decomp_session_stat["elapsed_seconds"],
+    }
+    store.record_budget(issue_number, "controller", decomp_usage)
+    emit_credit_alerts(config, decomp_usage, "controller", "decompose", issue_number=issue_number)
     plan = validate_plan(extract_json((output_dir / "decompose-output.txt").read_text(), "tasks"))
     context = {
         "version": 1,
@@ -991,9 +1177,7 @@ def run_implement(request: dict[str, Any]) -> dict[str, Any]:
     )
     if push.returncode != 0:
         raise FleetError(f"{push.stderr.strip()}\n{push.stdout.strip()}")
-    usage = fleet_recovery.parse_kimi_usage(
-        (workspace / "implementation.jsonl").read_text(errors="replace")
-    )
+    usage = read_kimi_session_usage(workspace)
     return {
         "branch": branch,
         "head_commit": head,
@@ -1093,11 +1277,13 @@ def run_review(request: dict[str, Any], config: dict[str, Any]) -> dict[str, Any
     if run_checked(["git", "status", "--porcelain"], cwd=repo_dir).stdout.strip():
         raise FleetError("Reviewer 修改了候选工作区，审查结果无效")
     review = parse_review((workspace / "review-output.txt").read_text(), request["head_commit"])
+    rev_session_stat = fleet_credit_monitor.parse_kiro_session_credits(
+        (workspace / "review-output.txt").read_text(errors="replace")
+        + (workspace / "review-stderr.log").read_text(errors="replace")
+    )
     review["usage"] = {
-        "credits": fleet_recovery.parse_kiro_credits(
-            (workspace / "review-output.txt").read_text(errors="replace")
-            + (workspace / "review-stderr.log").read_text(errors="replace")
-        ),
+        "credits": rev_session_stat["credits"],
+        "elapsed_seconds": rev_session_stat["elapsed_seconds"],
         "input_tokens": 0,
         "output_tokens": 0,
     }
@@ -1482,6 +1668,14 @@ def run_task(
                 ).stdout.strip()
                 parsed = json.loads(raw.splitlines()[-1])
                 store.record_budget(issue_number, role, parsed.get("usage") or {})
+                emit_credit_alerts(
+                    config,
+                    parsed.get("usage") or {},
+                    role,
+                    "implement",
+                    issue_number=issue_number,
+                    task_id=task_id,
+                )
                 memo["implemented"] = parsed
             return memo["implemented"]
 
@@ -1525,6 +1719,14 @@ def run_task(
                 parsed = parse_review(raw, head_commit)
                 parsed = review_filter(parsed, config, pr_url)
                 store.record_budget(issue_number, "reviewer", parsed.get("usage") or {})
+                emit_credit_alerts(
+                    config,
+                    parsed.get("usage") or {},
+                    "reviewer",
+                    "review",
+                    issue_number=issue_number,
+                    task_id=task_id,
+                )
                 memo["review"] = parsed
             return memo["review"]
 
@@ -1829,7 +2031,14 @@ def run_daemon(config: dict[str, Any]) -> None:
     store = Store()
     ensure_labels(config)
     active_issue_recovery(store, config)
+    last_pat_check_date: str | None = None
     while True:
+        today_utc = datetime.now(UTC).date().isoformat()
+        if today_utc != last_pat_check_date:
+            last_pat_check_date = today_utc
+            pat_result = check_pat_expiration(config)
+            if pat_result.get("processed"):
+                store.event("alert.pat_expiry_emitted", pat_result)
         try:
             issues = json.loads(
                 run_checked(
@@ -1951,6 +2160,8 @@ def deploy(config: dict[str, Any], config_path: str | None, roles: list[str] | N
     files = {
         "fleet_scheduler.py": script_path.read_bytes(),
         "fleet_recovery.py": script_path.with_name("fleet_recovery.py").read_bytes(),
+        "fleet_credit_monitor.py": script_path.with_name("fleet_credit_monitor.py").read_bytes(),
+        "fleet_alert_delivery.py": script_path.with_name("fleet_alert_delivery.py").read_bytes(),
     }
     rules_path = script_path.parent / "fleet-operating-rules.md"
     if rules_path.exists():
