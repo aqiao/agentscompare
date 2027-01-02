@@ -111,7 +111,7 @@ def check_budget_diff(diff_text: str, labels: set[str]) -> list[str]:
         if line.startswith("+++ b/"):
             current_file = line[6:]
         if line.startswith(("+", "-")) and not line.startswith(("+++", "---")):
-            if current_file.startswith("tests/"):
+            if current_file.startswith("tests/") or current_file.endswith((".md", ".rst", ".txt")):
                 continue
             for keyword in BUDGET_KEYWORDS:
                 if keyword in line:

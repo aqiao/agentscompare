@@ -1023,6 +1023,8 @@ PR：{request["pr_url"]}，基线分支：{request["base_branch"]}。
 审查 `git diff origin/{request["base_branch"]}...HEAD` 和必要的上下文代码，检查正确性、回归、
 安全性、契约一致性和测试。验证要求：{test_text}。
 只读代码和运行测试，不得修改候选代码、提交、push 或 merge。
+审查前阅读 control/ 下适用约定（尤其 architecture.md 第 21 章强制标准），
+核对是否违反预算保护、权限与自我修改边界约束。
 审查范围仅限代码逻辑、正确性、安全性、接口契约实现和测试质量。
 分支命名、PR 标题、PR 正文和已有 commit message 由平台统一管理，不得以此要求 REQUEST_CHANGES。
 Plan Coverage、Amplify 等非必需检查由平台处理，不要以它们的失败作为打回理由。

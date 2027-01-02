@@ -3,11 +3,11 @@
 | 项目 | 内容 |
 |---|---|
 | 文档状态 | Draft，供评审 |
-| 版本 | v0.4 |
-| 日期 | 2027-01-01 |
+| 版本 | v0.5 |
+| 日期 | 2027-01-02 |
 | 对应需求 | `control/requirements/requirements.md` v0.3 |
-| 相关文档 | `control/metrics/metrics.md`、`control/research/orca-evaluation.md` |
-| 架构范围 | 本地 MVP，兼顾后续团队化和自动路由 |
+| 相关文档 | `control/metrics/metrics.md`、`control/research/orca-evaluation.md`、`control/runbooks/fleet-operating-rules.md` |
+| 架构范围 | 本地 MVP、四角色远程协同车队及其受控自我演进，兼顾后续团队化和自动路由 |
 
 ## 修订记录
 
@@ -17,6 +17,7 @@
 | v0.2 | Kiro Adapter 改为基于 `kiro-cli` headless；评测器 P0 即使用 L2 隔离；沙箱移出平台工作区；新增干净 Agent 配置、顺序比较和路径审计；新增隐藏测试管理；新增 Usage、CostRecord、PriceBook、AccountSnapshot 实体和 Metering 组件；Run 状态机去掉 `verifying`；Adapter 结果拆成三个独立维度；报告改为静态 HTML/JSON；新增与 Orca 的关系和 ADR-010 至 ADR-013 |
 | v0.3 | 明确不基于 Orca 实现（ADR-010）；新增 ComparisonRound 和 HumanIntervention 实体、分轮淘汰流程和预算检查；新增 ADR-014 至 ADR-016 |
 | v0.4 | A-11 探查结论：Kimi 2.11.1 非交互参数和写文件权限、会话定位、Run 级用量主数据源及降级规则；修正受控 profile 与跨会话状态隔离措施 |
+| v0.5 | 远程四角色车队拓扑与 GitHub App 认证、不可变版本部署与进程版本锁定（`SELF_SCRIPT_FILE`）、防烧 Token 三层熔断与无进展哈希检测、无人值守授权约定、CI 自我修改静态策略门禁、SelfHeal-1/2/3 错误驱动 Issue 修复组件标准；新增 ADR-017 至 ADR-024 与第 21 章 |
 
 ## 1. 架构目标
 
@@ -196,6 +197,24 @@ agentscompare 控制进程
 ```
 
 只有出现长时间任务、并发调度或远程 Worker 需求时，才拆出常驻 daemon。
+
+### 5.4 远程多 Agent 生产拓扑（四角色车队）
+
+远程车队由 `control/fleet-agents.json` 描述角色拓扑，由 `scripts/fleet_scheduler.py` 的守护进程和 `scripts/fleet_recovery.py` 的恢复规则驱动；机器级操作手册见 `control/runbooks/fleet-operating-rules.md`。当前生产拓扑如下（公网均为固定 EIP，账号内 SSH keypair 统一为 `dwlle-ac-virginia`）：
+
+| 角色 | EC2 实例（固定 EIP） | 模型与 CLI | GitHub 身份 | 常驻服务 |
+|---|---|---|---|---|
+| `controller` | `ac-controller-bot`（`52.20.103.161`） | Kiro `claude-opus-5.5` | `dwlle-ac-controller` App（拆解、建 PR、合并、评论、打标签）；`jjhe369` 用户 PAT（提交计入分支保护的审批，仅存 controller） | `agentscompare-fleet.service`（systemd user，linger 开启） |
+| `frontend` | `ac-frontend-bot`（`98.80.164.10`） | Kimi `kimi-code/k3.2-flash` | `dwlle-ac-dev` App | 无常驻 daemon，由 controller 通过内网 SSH 调用 |
+| `backend` | `ac-backend-bot`（`100.25.128.183`） | Kimi `kimi-code/k3.1-pro` | `dwlle-ac-dev` App | 同上（frontend 与 backend 共用 dev App，各自独立工作区） |
+| `reviewer` | `ac-reviewer-bot`（`23.21.178.61`） | Kiro `claude-sonnet-5.6` | 代码拉取/审查环境用 `dwlle-ac-reviewer` App；原生 PR Review 由 controller 以 `jjhe369` 提交 | 同上 |
+
+网络与安全约束：
+
+- **AWS 权限**：4 台 EC2 统一挂 instance profile `ac-dev-ec2-profile-role`（配套安全组 `ac-dev-ec2-sg`），**任何机器上禁止配置 AWS AK/SK**；AWS SDK/CLI 和 boto 调用只走 IMDS 临时凭证。
+- **SSH 拓扑**：controller 到 worker 走 VPC 内网 IP（配置 `roles.<role>.ssh_target`，controller 专用密钥 `~/.ssh/agentscompare_fleet`）；本机到 4 台节点走 EIP + `dwlle-ac-virginia.pem`。
+- **GitHub App token**：每台节点只持有对应 App 的私钥（`~/.config/agentscompare/github-app.pem`，权限 `0600`），由 `scripts/github_app_token.py` 用 `client_id` 签 JWT 换取 installation token 并缓存到临期前 5 分钟刷新；`gh` 包装器与 `git credential` 均动态注入 `GH_TOKEN`，不落地长期 GitHub PAT。
+- **运行目录与 Release 布局**：生产代码位于 `~/.local/share/agentscompare-fleet/releases/<release_id>/`，激活指针为同目录下的相对软链接 `current`；兼容路径 `~/.local/lib/agentscompare/` 下为原子替换的符号链接。车队运行时状态与 SQLite 位于 `~/.local/share/agentscompare-fleet/`（`state.db`、`issues/`、`work/`、`reviews/`、`sequencer-state.json`）。
 
 ## 6. 数据架构
 
@@ -1100,6 +1119,14 @@ Orca（Stably AI，MIT）这类工具负责开发者日常同时使用多个 Age
 | ADR-014 | 横向比较只在对比任务集上按轮次进行，支持分轮淘汰和预算上限 | 每个配置都要跑，成本为配置数 × Task 数 × 重复次数；把比较限定在固定任务集并淘汰明显更差的配置，使成本可预期 |
 | ADR-015 | 人工投入时间以自报区间为主，等待时间自动测量 | 投入时间无法可靠自动测量；按编辑器活动推算不稳定且涉及隐私；区间自报负担小、粒度够用 |
 | ADR-016 | SQLite 作为状态存储，DuckDB 只作为可选的只读分析工具 | 控制面以多进程小事务为主，SQLite WAL 适合；DuckDB 同时只允许一个读写进程，适合聚合分析，可只读挂载 SQLite 并直接查询 JSONL |
+| ADR-017 | 远程车队 GitHub 自动化采用三个 GitHub App（controller/dev/reviewer），审批提交采用有仓库写权限的协作者用户 PAT，不依赖 Bot 的 APPROVE 满足必需审批 | GitHub 分支保护的必需审批不计入 `authorAssociation: NONE` 的 Bot review；dev App 只给 `contents: write` 隔离权限且不给 `issues` 权限，controller App 负责合并，形成最小权限隔离 |
+| ADR-018 | 防烧 Token 的第一原则是把非代码问题交给确定性程序处理，不让报错字符串盲目进入开发 Agent 反馈链 | 实测中目录非空、git 历史分叉、PR 元数据文案等非代码报错进入 Kimi 反馈链后会导致相同提示词反复重跑；本地测试门禁 + 责任链 + 阶段级 LLM 结果缓存能把这些开销降为 0 |
+| ADR-019 | 不在生产调度器运行时热生成或热执行 LLM 编写的规则代码；规则演进走离线 Issue + PR + CI 回归测试 + 不可变 release 灰度发布 | 单行报错是根因的有损压缩，长尾错误会导致规则爆炸与误判；离线 coding agent 有源码与测试反馈闭环，配合 CI 和回滚才能形成可信验证器 |
+| ADR-020 | 不可变版本目录部署 + `current` 软链接原子切换 + 运行进程锁定 `SELF_SCRIPT_FILE` 真实路径 | 防止覆盖正在执行的脚本导致新旧版本混跑；在途任务锁定旧 release 跑完，新任务用新版本，回滚只切软链接不影响在途任务 |
+| ADR-021 | 合并到 main 不等于部署到生产；合并后的 Staging 验证只签发批准指针（`prod-approved-release.json`），不直接切换生产软链接 | 明确源码主干与生产版本状态解耦，保留独立生产发布门禁（人工或策略批准），避免自动修复回路直接改写线上运行环境 |
+| ADR-022 | 用无进展哈希（代码树哈希 + 反馈指纹）作为跨错误类型的兜底熔断，配合硬预算上限 | 不需要理解未知错误语义即可识别“重复动作无产出”；比让模型在线生成新规则更通用且零 token 成本 |
+| ADR-023 | CI 自我修改策略门禁纳入既有必需检查 `Lint (ruff)`，受保护路径需人工 `allow-core-policy` 标签且规则模块 AST 纯计算不可豁免 | 防止 Agent 修改自己的权限/预算/CI 约束或给自己加放行标签；`labeled`/`unlabeled` 均触发 CI 防止标签状态绕过 |
+| ADR-024 | AWS 侧权限完全走 EC2 instance profile，CD 优先采用节点拉取式（或本地 deploy）发布，不在 GitHub Secrets 存长期 AWS AK/SK | 降低长期密钥外泄面，利用 IMDS 临时凭证；与 GitHub App 短期 installation token 机制一致 |
 
 ## 17. 需求到架构的映射
 
@@ -1195,3 +1222,124 @@ AgentsCompare 的核心不是 Agent 进程管理器，而是一条可信的软�
 ```
 
 这个架构允许第一阶段用很小的实现覆盖 Kimi、Kiro、真实项目和 Git Task，同时不阻碍后续增加更强隔离、更多 Agent、自动路由和团队能力。
+
+## 21. 远程多 Agent 自我演进与防烧 Token 标准（v0.5，强制执行）
+
+本章是所有参与 `aqiao/agentscompare` 仓库开发的 Agent（controller 拆解模型、frontend/backend 开发模型、reviewer 审查模型以及辅助修改本平台代码的本地 Agent）**必须遵守的工程标准**。相关规则代码位于 `scripts/fleet_recovery.py`、`scripts/check_policy_gate.py`、`scripts/fleet_issue_factory.py`、`scripts/fleet_red_green.py`、`scripts/fleet_staging_gate.py`；运维操作手册位于 `control/runbooks/fleet-operating-rules.md`。
+
+### 21.1 错误驱动自我修改闭环与生产边界
+
+标准闭环固定为七个阶段，不允许跳过验证或直接从报错热改线上进程：
+
+```text
+① 线上错误捕获（程序聚合指纹、去重、限流，0 模型 token）
+  → ② 在 GitHub 自动创建修复 Issue（携带证据包、文件白名单与 Red-Green 验收要求）
+  → ③ Worker 在隔离分支实现修复并新增回归测试
+  → ④ 验证：本地 ruff/pytest 门禁 + Red-Green 回归验证 + GitHub Actions 必需 CI + Reviewer 审查
+  → ⑤ 合并到 main（自动流程到此终止，线上生产环境不发生任何变化）
+  → ⑥ 在隔离 Staging 环境部署并运行冒烟验证（只写生产批准指针，不碰生产软链接）
+  → ⑦ 经人工或显式策略批准后才发布到生产（不可变 release 部署 / 软链接原子切换）
+```
+
+强制约束：
+
+1. **合并 main ≠ 部署生产**：main 代表“已通过代码级 CI 和审查的候选版本”，线上版本只看节点 `releases/current` 指向的 release_id 和批准记录。任何时候新增自动 CD，都必须保留独立的 Staging 验证和生产发布门禁。
+2. **不做运行时热补丁**：禁止在生产调度器进程内根据单条报错调用模型生成 Python 代码直接执行；也不要把模型现场生成的正则规则无限堆进运行时规则库（错误类型是开放长尾，会规则腐化与误伤）。新规则的诞生走 `Issue → PR → CI → 灰度部署`。
+3. **客观验证器优先（Red-Green）**：自动修复不能只靠模型说“修好了”。必须用程序证明新增回归测试在旧基线代码上失败（Red）、在候选代码上通过（Green）且全量测试通过。
+4. **验证器与爆炸半径意识**：行业里自动修复是否可靠，关键取决于验证 oracle 的客观性和故障爆炸半径（隔离环境、文件白名单、软链接回滚、预算熔断），而不是“在线”或“离线”的形式标签。
+
+### 21.2 模型与程序的职责划分
+
+| 类别 | 负责方 | 具体内容 |
+|---|---|---|
+| 代码编写与逻辑判断 | LLM（Kimi / Kiro） | 实现功能、按真实代码缺陷反馈修代码、只读审查代码逻辑与测试质量 |
+| 环境、Git 与 GitHub 操作 | Python 程序 | 清理工作目录、clone/worktree、`--force-with-lease` 推任务分支、生成 commit trailer 与 PR 模板、调 API 修改 PR 文案、轮询 CI、提交与校验原生 review、合并 PR、关闭 Issue |
+| 测试与静态检查 | Python 程序（推送前门禁） | `run_implement` 推送前若存在 `pyproject.toml` 强制运行 `uv run ruff check .` 与 `test_command`（缺省 `uv run pytest -q`）；失败抛 `LOCAL_GATE_FAILED`，不推送、不触发 reviewer LLM，只把日志尾部（≤3500 字符）反馈给下一轮开发 |
+| 错误分类与恢复策略 | `scripts/fleet_recovery.py` | `classify_error` 把异常映射到固定类别（`workspace`、`git_diverged`、`infra`、`code_gate`、`no_changes`、`auth_budget`、`unknown`），`RecoveryChain` 按优先级返回白名单动作（`retry_stage`、`agent_feedback`、`fail_attempt`、`halt`） |
+
+具体规则：
+
+1. **LLM 结果按阶段记忆化**：`run_task` 在单轮内缓存已成功的实现结果与审查结果；下游阶段（建 PR、提交 review、查 CI、合并）发生程序性重试时**绝不重复调用已成功的模型**。
+2. **基础设施错误不喂模型改代码**：`infra`（超时、429/5xx、连接重置等）由 `TransientInfraRule` 程序退避重试当前阶段（最多 3 次，15s/30s/60s 间隔），不占用 LLM 修复轮次；重试耗尽走有界整单重试，不把网络报错塞给 Kimi 去改代码。
+3. **未分类错误的保守策略**：`unknown` 先在程序层原地重试该阶段 1 次（LLM 已缓存不重跑）；仍失败交给有界整单重试并写入 `incidents` 表，**不盲目让开发模型改代码**。
+4. **无人值守授权约定（源自 #12 教训）**：`implement_prompt` 明确告知所有开发 Agent：平台以无人值守模式运行，用户已授权常规写文件、测试、验证性探查与少量额度消耗。遇到 Issue 里写“执行前需要确认”时，按已授权直接执行（嵌套探查 CLI 调用控制在 10 次以内），**严禁以“等待维护者确认”零提交退出**；遇到不可解除的外部凭证/权限硬阻塞，必须把原因写入交付说明文件并提交，不得空手退出。
+5. **零提交错误进入有界反馈**：`没有产生新提交` 归类为 `no_changes`，由 `NoChangesRule` 生成明确写入文件义务的反馈进入下一轮（受最多 3 轮上限限制），禁止原 prompt 盲重试。
+6. **Reviewer 审查边界与程序过滤**：`review_prompt` 限定 reviewer 只审代码逻辑、正确性、安全性和测试质量；分支命名、PR 标题/正文、已有 commit message 由平台管理。`filter_review` 在程序里剔除指向元数据伪位置或非必需 CI（`Plan Coverage`/`Amplify`）的意见；若剔除后 `REQUEST_CHANGES` 没有剩余 findings，直接改为 `APPROVE` 并记录 `filtered_findings`。
+7. **JSON 抽取容错**：`extract_json` 先尝试代码块/全文的 `json.loads`（`strict=True/False`），失败后扫描文本中的 `{` 位置用 `JSONDecoder(strict=False).raw_decode` 找包含目标 key 的对象，避免因模型在结尾附带非 JSON 代码块就作废已花 credits 的拆解成果。
+
+### 21.3 防烧 Token 预算与熔断（不可绕过的底线）
+
+所有熔断均不依赖模型自觉，由代码强制执行：
+
+1. **轮次硬上限**：单任务单次 Issue 运行 `max_rounds = min(config["review_rounds"], 3)`，即使配置调大也不能超过 3 轮。
+2. **无进展哈希熔断（`NO_PROGRESS`）**：每次实现提交后记录 `git rev-parse HEAD^{tree}` 代码树哈希（防止空 commit 制造假进展）与后续反馈/错误的指纹，计算签名持久化在 `tasks.last_progress_sig` 与 `progress_stalls`。连续两次尝试签名完全一致时判定无进展，**立即终止任务循环，不发起下一次 LLM 调用**，并报 `NO_PROGRESS` 失败。
+3. **用量账本与硬预算**：SQLite `budget_ledger` 表逐次记录模型用量（Kiro 从 stderr 解析 `Credits: X`，Kimi 从 `stream-json` 解析 token usage；解析结果随实现/审查结果回传 controller 入库），每次调用模型前 `check_issue_budget` 检查：
+   - 单 Issue Kiro credits 默认上限 `200`（`max_issue_kiro_credits` 可配）；
+   - 单 Issue Kimi 总 tokens 默认上限 `15,000,000`（`max_issue_kimi_tokens` 可配）；
+   - 1 小时全局窗口 Kiro credits 默认上限 `600`（`max_global_kiro_credits_per_hour` 可配）。
+   任一超限立即抛 `BUDGET_EXCEEDED`：任务和 Issue 直接标记失败、顺序派单停机、**绝不进入自动重试**。
+4. **批量/顺序派单与整单重试预算**：批量派单守护按依赖拓扑顺序每次只给 1 个 Issue 打标签，前单关闭才派下一单；整单失败自动重试上限 2 次（退避 120s、300s），计数持久化在 `sequencer-state.json`（**服务重启不清零预算**）；2 小时滑动窗口全局重试超过 6 次触发全局熔断；`BUDGET_EXCEEDED`、`FATAL_`、`NO_PROGRESS` 前缀错误一律立即停止派单服务（`Restart=no`，不会自动复活）。
+5. **并发默认**：常规顺序推进 `max_parallel_issues: 1`、`max_parallel_tasks: 1`；仅在验证优先级任务或无冲突新模块时临时允许 `max_parallel_issues: 2`（且 `max_parallel_tasks` 保持 1），要求各 Issue 改动文件不重叠。
+
+### 21.4 错误分类与目标演进方向（客观行业原则）
+
+- **报错字符串匹配只是过渡方案**：当前 `classify_error` 用正则匹配 stderr/异常文本属于兼容性兜底。业界成熟做法（K8s `Status.reason`、Temporal failure category、gRPC status code）是在错误产生源头返回**结构化错误码 + `retryable` 布尔标志 + `retry_after` 提示**。
+- **演进方向**：后续自研适配器、沙箱与脚本应尽量抛出带 `code` / `retryable` 字段的类型化错误或输出 JSON 错误对象，让恢复策略按结构化错误码映射到第 21.2 节的动作枚举，减少正则歧义和误分类。
+- **不把报错指纹直接等同于根因**：如 `没有产生新提交` 可能对应等待人工确认、代码早已提交或无变更需求等不同根因；因此任何恢复策略动作都必须处于安全白名单内（不能执行删除文件、强推 main、放宽预算等副作用不受控的动作）。
+
+### 21.5 不可变版本部署与回滚标准
+
+1. **目录与链接**：每次发布生成 `~/.local/share/agentscompare-fleet/releases/<release_id>/`（`release_id` 由发布内容 sha256 前 12 位计算），先写 `.tmp-...` 临时目录并用 `compile()` 校验 `.py` 语法后原子 `os.replace` 落位；`current` 用相对软链接指向 release_id，并通过临时软链接 `os.replace` 原子更新。
+2. **永不原地覆盖**：禁止对正在运行的脚本文件执行 `install` 原地字节覆盖。兼容路径 `~/.local/lib/agentscompare/{fleet_scheduler.py,fleet_recovery.py,...}` 只做原子替换的符号链接，指向激活 release 中的真实文件；`fleet_recovery.py` 等辅助模块先于主脚本就绪，避免 import 时序缺模块。
+3. **进程版本锁定**：`SELF_SCRIPT_FILE = Path(__file__).resolve()`，`runtime_script_command()` 返回该真实路径。`run_task` 调用远端 `remote-implement`/`remote-review` 以及 `run_daemon` 启动 `run-issue` 子进程**必须使用 `runtime_script_command()`**，使同一任务从开始到结束始终使用同一 release 目录中的脚本，即使部署中途切换了 `current` 软链接。
+4. **保留与清理**：默认保留最近 `RELEASE_KEEP = 5` 个 release 目录，清理逻辑永远保护 `current` 当前指向的目录。
+5. **回滚语义**：回滚 = 原子切换 `current` 及兼容软链接回上一个稳定 release_id（秒级、0 模型 token）；在途任务因锁定 `SELF_SCRIPT_FILE` 不受影响继续跑完。发布器与 `install_service` 重启控制器 daemon 时不得杀死独立的 `agentscompare-fleet-issue-*.service` 任务单元（`active_issue_recovery` 只恢复非活跃单元）。
+
+### 21.6 GitHub 身份、分支保护与审批门禁标准
+
+1. **GitHub App 权限边界**：controller App 有 `issues`/`pull_requests`/`contents` write 与 `checks`/`statuses` read，负责建 PR、评论、合并；dev App 只有 `contents: write`（专门给开发 Worker 推分支），**无 `issues` 写权限，不能给 PR 或 Issue 加标签**；reviewer App 有 `contents: read`、`pull_requests: write`。
+2. **审批计数事实与标准流程**：GitHub 分支保护 `required_pull_request_reviews` 不计入 Bot review（`authorAssociation: NONE`，`reviewDecision` 仍为 `REVIEW_REQUIRED`）。因此标准流程为：reviewer 节点 Kiro 输出结构化审查 JSON → controller 上的 `submit_github_review` 使用 `roles.reviewer.approval_token_file`（当前为协作者 `jjhe369` 的 classic PAT）通过 **REST `POST /repos/{repo}/pulls/{n}/reviews`** 提交 `APPROVE` 或 `REQUEST_CHANGES`（`gh pr review` 走 GraphQL，该账号 GraphQL 配额曾被打满，故禁用）→ `verify_review` **使用同一 token** 调 REST reviews 接口核对 `user.login` 等于 `approval_github_user`、`commit_id` 等于候选 SHA 且 `state` 匹配（该账号被平台隐藏主页时，其他 token 查 reviews 列表返回空，必须用本账号 token 查询）。原始 Kiro 审查结论先经 `filter_review` 过滤再提交。
+3. **PAT 保管**：该 PAT 只存在 controller 节点 `~/.config/agentscompare/reviewer-approval.pat`（权限 `0600`），不放在能运行 bash 工具的 reviewer Agent 机器上，不进 Git；当前 token 到期日为 **2027-01-30**，到期前人工覆盖该文件即可生效（模块每次提交实时读文件，无需重启服务）。严禁在代码、测试 fixture 或 Issue 正文中写入真实 PAT（单测只用 `ghp_test_token` 之类假值）。
+4. **分支保护基线**：main 开启 `enforce_admins: true`、禁止 force push、禁止删除分支；必需状态检查为 `Lint (ruff)` 与 `Test (pytest)`（两者由 `.github/workflows/ci.yml` 执行，其中 `Lint (ruff)` 内含策略门禁步骤）。`Plan Coverage` 和 AWS Amplify preview 当前为非必需检查，不阻塞合并（`Plan Coverage` 失败通常与平台分支命名/commit trailer 约定有关，后续如需消除应由程序补齐模板而非消耗 LLM 轮次）。必需 PR 审批开关由维护者决定；开启时由第 2 条的 `jjhe369` 审批路径满足。
+5. **Git 纪律**：任务分支格式为 `agent/i<issue_number>-<task_id>`；Worker 内 Kimi 被禁止自行 push/建 PR/审批/合并（由 `run_implement` 平台代码统一 commit/push）；提交历史只追加，禁止 `git reset`/`git rebase`/`--amend` 改写已有提交；平台 push 使用 `git push --force-with-lease` 保护租约。PR 创建前程序先查同名 open PR 复用已有 `pr_url`，保证幂等；合并函数对已 `MERGED` 的 PR 幂等返回 merge commit。
+
+### 21.7 自我修改范围与 CI 策略门禁标准
+
+`scripts/check_policy_gate.py` 作为必需检查 `Lint (ruff)` 的一个步骤在 `pull_request` 时执行（checkout `fetch-depth: 0`），任何改动触及红线直接令 CI 失败、阻断合并：
+
+1. **触发与标签安全**：workflow 的 `pull_request` 触发 `types` 必须包含 `[opened, synchronize, reopened, labeled, unlabeled]`。人工放行标签为 **`allow-core-policy`**——加标签会触发重跑放行，**去掉标签也会触发重跑并拦截**，防止标签状态绕过。开发 Agent 所用 dev App 因没有 `issues` 权限无法给自己加此标签。
+2. **受保护路径（无标签即拒绝）**：`.github/workflows/`、`pyproject.toml`、`uv.lock`、`control/fleet-agents.json`、`scripts/fleet_scheduler.py`、`scripts/sequence_plan_issues.py`、`scripts/check_policy_gate.py`、`tests/test_policy_gate.py` 以及 `scripts/rules/` 目录下所有文件。
+3. **预算保护代码行（非 `tests/` 文件）**：diff 的增删行若包含 `BUDGET_EXCEEDED`、`check_issue_budget` 或任一预算上限配置键（`max_issue_kiro_credits`、`max_global_kiro_credits_per_hour`、`max_issue_kimi_tokens`），无 `allow-core-policy` 标签一律拒绝。
+4. **规则模块 AST 纯计算约束（无条件执行，带标签也不豁免）**：针对 `scripts/fleet_recovery.py` 和 `scripts/rules/*.py` 的新增源码用 `ast.parse` 检查：禁止 import `os`、`subprocess`、`socket`、`urllib`、`http`、`requests`、`ctypes`、`importlib`、`multiprocessing`、`pathlib`；禁止调用 `eval`、`exec`、`__import__`、`compile`、`open` 及 `.system`/`.popen`/`.write_text`/`.write_bytes`/`.unlink`/`.rmdir`/`.rmtree`/`.remove`；禁止访问任何 `__` 开头的 dunder 属性。规则模块只能做纯计算和返回动作决策，副作用由调度器执行。
+5. **给 Issue 写代码的任务拆分准则**：若希望某个改动由远程 bot 全自动实现和合并（无需人工中途加标签），应将其设计为**新增或修改非受保护的新模块和对应新测试文件**（例如本次三个 SelfHeal 模块各自独立成文件、互不 import 未合并代码、文件路径互不重叠，实现无冲突并行）。涉及核心控制流或保护文件的自我修改，必须人工跟进 PR 并人工添加 `allow-core-policy` 标签。
+
+### 21.8 错误驱动 Issue 修复闭环组件标准（SelfHeal-1 / 2 / 3）
+
+以下三个模块已经过远程 bot 实现、离线测试和审查并合入 main。它们的设计契约是所有后续维护者和 bot 必须保持的标准：
+
+| 组件与文件 | 职责与关键接口 | 必须保持的安全/验收契约 |
+|---|---|---|
+| **SelfHeal-1**<br>`scripts/fleet_issue_factory.py` | 把线上错误转化为去重、限流、脱敏后的 GitHub Issue 决策与载荷。接口：`redact_secrets`、`normalize_error`、`compute_fingerprint`（返回 16 位 hex）、`parse_open_issue_fingerprints`、`decide_action`、`build_issue_payload`、`apply_decision_and_record` | ① 指纹输入先归一化（剥离 commit SHA、临时路径、ISO 时间戳），使相同错误不会因时间/路径变化生成重复 Issue；② 指纹写入隐藏注释 `<!-- fleet-bug-fingerprint: ... -->`；③ 已有同指纹 open Issue 时只评论且受评论冷却（默认 1800s）保护；④ 无重复时仍受在途自动修复 open 上限（默认 1 个）和每小时新建上限（默认 2 个）限制；⑤ `ghp_`/`github_pat_`/`gho_`/`ghs_` 及 PEM 私钥必须脱敏为 `<REDACTED_*>`；⑥ 生成正文必须包含文件改动白名单、禁改预算/CI/密钥约束以及 **Red-Green 验收要求**，并写明“合并 main 不自动部署生产”。 |
+| **SelfHeal-2**<br>`scripts/fleet_red_green.py` | 在隔离 git worktree 中证明候选回归测试“在旧基线失败、在候选通过、全量通过”。接口：`run_command`、`prepare_detached_worktree`、`remove_worktree`、`select_test_files`、`verify_red_green`、`format_agent_feedback` | ① 绝不 checkout 或修改原仓库当前分支/工作区，所有临时 worktree 在 `finally` 中 `git worktree remove --force` 并清理残留；② 先准备 base 工作区并把 `<head_ref>` 版本的测试文件内容拷入 base 运行，期望非零退出（Red）；base 上退出 0 判 `RED_TEST_PASSED_ON_BASE` 失败；③ 再在 head 跑测试期望 0（Green），最后跑全量测试期望 0；④ 过滤 `changed_files` 无测试文件时返回 `NO_REGRESSION_TEST`；⑤ **防符号链接/特殊文件绕过**：测试文件必须是普通 Git blob（mode `100644` 或 `100755`），symlink 等一律判失败；清理路径防跟随符号链接删外部目录；⑥ 子进程独立进程组执行，超时先 TERM 后 KILL；返回结构化退出码、截断日志与 `format_agent_feedback` 摘要。 |
+| **SelfHeal-3**<br>`scripts/fleet_staging_gate.py` | 在隔离 Staging 目录构建和验证 release，验证通过仅签发“生产批准指针”。接口：`staging_root_for`、`validate_release_id`、`build_staging_release`、`run_staging_checks`、`write_prod_approval`、`read_prod_approval`、`run_release_gate` | ① `release_id` 严格校验字符集且拒绝 `..`，防路径穿越；② Staging 根目录与生产 `prod_root` **平级独立**（`prod_root` 同级 `*-staging` 目录），绝不建在 `prod_root` 内；③ 冒烟命令串行执行、任一失败立即短路，输出尾部截断记录；④ `write_prod_approval` 只接受 `passed=True` 且 `staging_dir` 目录名与 `release_id` 完全一致的报告，否则抛 `ValueError` 且不修改已有批准文件；⑤ 批准结果原子写入 `approval_file`（`prod-approved-release.json`，含 `staging_verified: True`）；⑥ **绝不修改生产 `prod_root` 或 `current` 软链接**——生产切换只在未来读取批准指针的显式发布动作中发生；⑦ 状态持久化到 JSON，已 `verified` 的 release 幂等短路不重跑，已 `failed` 默认不重跑除非 `retry_failed=True`。 |
+
+**当前启用状态与串联约定（后续 bot 必读）**：
+
+- SelfHeal-1/2/3 目前**已合入 main 但尚未作为常驻服务在生产环境运行**，当前生产跑的主流程仍是 `agentscompare-fleet.service`（label `agentscompare-task` → Kiro 拆解 → Kimi 实现 → 本地门禁 → Kiro 审查 → controller 审批/CI/合并 → 关闭 Issue）。未来要激活 SelfHeal 闭环时，应在 controller 上部署独立的编排进程/服务，不修改 `run_task` 的预算保护逻辑。
+- 桥接标签约定：SelfHeal-1 默认给自动 Issue 打 `fleet-bugfix` 标签（该标签不在控制器默认监听列表里，因此**不会意外触发自动开发**）；控制器默认只消费 `agentscompare-task` 标签。正式串联时，编排器应在确认该 `fleet-bugfix` Issue 符合当前在途上限后，由 controller 身份追加 `agentscompare-task` 标签交给 Worker 开发。
+- 生产发布闭环：SelfHeal-3 签发的 `prod-approved-release.json` 只是“生产发布批准凭证”，需要一个独立的受控发布器（按该指针运行不可变 release 安装与 `current` 软链接原子切换，并记录回滚指针）才会真正改变生产版本；在批准凭证未生成或校验失败时，发布器不得切换生产。
+
+### 21.9 Kiro 与 Kimi 登录态及账号风控安全
+
+1. **Kiro 只在 EC2 上运行与验证**：本机 macOS 不作为 Kiro 调用测试环境（避免异常活动风控关联本地常用账号；历史上 `jjhe369@gmail.com` 的 Kiro 账号因异常活动被临时封禁，当前在用的是通过 GitHub 登录、邮箱 `vke@live.com` 的 Kiro 账号）。不要在本机运行 `kiro-cli chat` 做验证。
+2. **登录态存储位置**：Kiro social token 存于各实例 `~/.local/share/kiro-cli/data.sqlite3` 的 `auth_kv`（键 `kirocli:social:token`），权限 `0600`，由 Kiro CLI 自动用 refresh token 续期；跨实例复制 token 只复制该键值到目标 sqlite，并删除可能冲突的旧 `codewhisperer:odic:token` 行。controller 与 reviewer 当前共用同一 Kiro 账号（不同 EIP），应避免无界并发压测同一 Kiro 账号。
+3. **Kimi 登录态**：各开发节点用 `~/.kimi-code/credentials/kimi-code.json`（权限 `0600`）和 `region=mainland-cn`；A-11 探查结论见 `control/research/kimi-probe.md` 与 8.3 节（非交互 `-p` 默认 auto 权限写文件，写权限边界由受控 profile `deny` 与沙箱提供，不能用 `--yolo` 当隔离）。
+
+### 21.10 持久化演进方向（SQLite → Aurora PostgreSQL）
+
+当前车队运行时状态存于 controller 的 SQLite `~/.local/share/agentscompare-fleet/state.db`（`issues`、`tasks`、`events` 以及 `budget_ledger`、`incidents` 表）。用户已新建 Aurora PostgreSQL 实例，后续持久化配置与跨机共享状态计划迁移至 Aurora PostgreSQL：
+
+- 迁移时应保持上层调用接口（`Store` 方法签名和返回值结构）不变，仅替换底层存储实现，保证旧 SQLite 数据可导出导入且 `CREATE TABLE IF NOT EXISTS` / 列迁移幂等。
+- `budget_ledger`（预算账本）和 `incidents`（问题档案）是优先迁移到共享数据库的表，便于所有节点实时查询全局预算与历史故障签名。
+- **数据库凭证与 AWS 权限**：数据库密码/连接信息从 AWS Secrets Manager 或 SSM Parameter Store 读取（IAM 权限挂到 EC2 instance profile 上，仅授予必要 secret 的只读权限），**严禁在 EC2 上配置 AWS AK/SK**，严禁把数据库密码或 Aurora 连接串明文写入 Git、`control/fleet-agents.json` 或镜像文件。
+
