@@ -343,6 +343,7 @@ def run_checked(
     input_text: str | None = None,
     timeout: int = 120,
     env: dict[str, str] | None = None,
+    allow_failure: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     process = subprocess.run(
         arguments,
@@ -354,7 +355,7 @@ def run_checked(
         check=False,
         env=env,
     )
-    if process.returncode != 0:
+    if process.returncode != 0 and not allow_failure:
         detail = process.stderr.strip() or process.stdout.strip()
         raise FleetError(f"命令失败（{process.returncode}）：{arguments[0]}\n{detail}")
     return process
@@ -391,6 +392,36 @@ def run_logged(
         err_tail = stderr_path.read_text(errors="replace")[-2500:]
         out_tail = stdout_path.read_text(errors="replace")[-2500:]
         raise FleetError(f"Agent 退出码 {return_code}：{err_tail}\n{out_tail}")
+
+
+USAGE_MARKER = "__AGENT_USAGE__"
+
+
+def fallback_test_command(command: str) -> str:
+    cmd = (command or "").strip()
+    for prefix in ("python -m pytest", "python3 -m pytest"):
+        if cmd.startswith(prefix):
+            return "uv run pytest" + cmd[len(prefix) :]
+    if cmd.startswith("pytest "):
+        return "uv run " + cmd
+    return "uv run pytest -q"
+
+
+def print_usage_marker(usage: dict[str, Any]) -> None:
+    print(USAGE_MARKER + json.dumps({"usage": usage}, ensure_ascii=False), flush=True)
+
+
+def extract_usage_markers(stdout_text: str) -> list[dict[str, Any]]:
+    found = []
+    for line in (stdout_text or "").splitlines():
+        if line.startswith(USAGE_MARKER):
+            try:
+                payload = json.loads(line[len(USAGE_MARKER) :])
+            except json.JSONDecodeError:
+                continue
+            if isinstance(payload, dict) and isinstance(payload.get("usage"), dict):
+                found.append(payload["usage"])
+    return found
 
 
 def run_gate_command(command: str, cwd: Path, log_path: Path, timeout: int) -> None:
@@ -891,7 +922,7 @@ def check_pat_expiration(config: dict[str, Any]) -> dict[str, Any]:
             timeout=30,
             check=False,
         )
-        if proc.returncode != 0:
+        if getattr(proc, "returncode", 0) != 0:
             return {"error": proc.stderr.strip()[:200]}
         exp_iso = parse_pat_expiration_header(proc.stdout)
         alerts = fleet_alert_delivery.pat_expiry_alerts(exp_iso)
@@ -932,6 +963,7 @@ def decompose(config: dict[str, Any], store: Store, issue: dict[str, Any]) -> di
 - 先冻结双方共享的 API、数据结构和错误契约，写入 shared_context。
 - 每个任务的 context 只写该角色需要的补充说明；避免要求两个开发者修改同一文件。
 - test_command 仅在仓库已有对应测试方式时填写，否则填 null。
+- test_command 填写时必须用 uv run pytest 形式，不要写裸 python 命令。
 
 最终只输出 json 代码块：
 ```json
@@ -1122,62 +1154,89 @@ def run_implement(request: dict[str, Any]) -> dict[str, Any]:
     start_head = run_checked(["git", "rev-parse", "HEAD"], cwd=repo_dir).stdout.strip()
     config = load_config(None)
     model = config["roles"][role]["model"]
-    run_logged(
-        ["kimi", "--output-format", "stream-json", "-m", model, "-p", implement_prompt(request)],
-        cwd=repo_dir,
-        stdout_path=workspace / "implementation.jsonl",
-        stderr_path=workspace / "implementation.stderr.log",
-        timeout=int(request["agent_timeout_seconds"]),
-    )
-    current_branch = run_checked(["git", "branch", "--show-current"], cwd=repo_dir).stdout.strip()
-    if current_branch != branch:
-        raise FleetError(f"开发 Agent 切换了分支：{current_branch}")
-    changes = run_checked(["git", "status", "--porcelain"], cwd=repo_dir).stdout.strip()
-    head = run_checked(["git", "rev-parse", "HEAD"], cwd=repo_dir).stdout.strip()
-    if changes:
-        run_checked(["git", "add", "-A"], cwd=repo_dir)
-        commit_message = (
-            f"feat({request['task_id']}): {request['task']['title']}\n\n"
-            f"Issue: #{request['issue_number']}"
-        )
-        if request.get("plan_item"):
-            commit_message += f"\nPlan-Item: {request['plan_item']}"
-        if request.get("acceptance"):
-            commit_message += f"\nAcceptance: {', '.join(request['acceptance'])}"
-        run_checked(["git", "commit", "-m", commit_message], cwd=repo_dir)
-    head = run_checked(["git", "rev-parse", "HEAD"], cwd=repo_dir).stdout.strip()
-    tree_hash = run_checked(["git", "rev-parse", "HEAD^{tree}"], cwd=repo_dir).stdout.strip()
-    if head == start_head and not (remote_exists and request.get("allow_existing_head")):
-        raise FleetError(f"{role} Agent 没有产生新提交 [TREE_HASH:{tree_hash}]")
-    gate_timeout = int(request["agent_timeout_seconds"])
+    usage: dict[str, Any] = {}
     try:
-        if (repo_dir / "pyproject.toml").exists():
-            run_gate_command("uv run ruff check .", repo_dir, workspace / "ruff.log", gate_timeout)
-        test_command = request.get("test_command")
-        if test_command or (repo_dir / "pyproject.toml").exists():
-            run_gate_command(
-                test_command or "uv run pytest -q",
-                repo_dir,
-                workspace / "tests.log",
-                gate_timeout,
+        run_logged(
+            [
+                "kimi",
+                "--output-format",
+                "stream-json",
+                "-m",
+                model,
+                "-p",
+                implement_prompt(request),
+            ],
+            cwd=repo_dir,
+            stdout_path=workspace / "implementation.jsonl",
+            stderr_path=workspace / "implementation.stderr.log",
+            timeout=int(request["agent_timeout_seconds"]),
+        )
+        usage = read_kimi_session_usage(workspace)
+
+        current_branch = run_checked(
+            ["git", "branch", "--show-current"], cwd=repo_dir
+        ).stdout.strip()
+        if current_branch != branch:
+            raise FleetError(f"开发 Agent 切换了分支：{current_branch}")
+        changes = run_checked(["git", "status", "--porcelain"], cwd=repo_dir).stdout.strip()
+        head = run_checked(["git", "rev-parse", "HEAD"], cwd=repo_dir).stdout.strip()
+        if changes:
+            run_checked(["git", "add", "-A"], cwd=repo_dir)
+            commit_message = (
+                f"feat({request['task_id']}): {request['task']['title']}\n\n"
+                f"Issue: #{request['issue_number']}"
             )
-    except FleetError as gate_error:
-        if "LOCAL_GATE_FAILED" in str(gate_error):
-            raise FleetError(f"{gate_error}\n[TREE_HASH:{tree_hash}]") from gate_error
+            if request.get("plan_item"):
+                commit_message += f"\nPlan-Item: {request['plan_item']}"
+            if request.get("acceptance"):
+                commit_message += f"\nAcceptance: {', '.join(request['acceptance'])}"
+            run_checked(["git", "commit", "-m", commit_message], cwd=repo_dir)
+        head = run_checked(["git", "rev-parse", "HEAD"], cwd=repo_dir).stdout.strip()
+        tree_hash = run_checked(["git", "rev-parse", "HEAD^{tree}"], cwd=repo_dir).stdout.strip()
+        if head == start_head and not (remote_exists and request.get("allow_existing_head")):
+            raise FleetError(f"{role} Agent 没有产生新提交 [TREE_HASH:{tree_hash}]")
+        gate_timeout = int(request["agent_timeout_seconds"])
+        try:
+            if (repo_dir / "pyproject.toml").exists():
+                run_gate_command(
+                    "uv run ruff check .", repo_dir, workspace / "ruff.log", gate_timeout
+                )
+            test_command = request.get("test_command")
+            if test_command or (repo_dir / "pyproject.toml").exists():
+                cmd = test_command or "uv run pytest -q"
+                try:
+                    run_gate_command(cmd, repo_dir, workspace / "tests.log", gate_timeout)
+                except FleetError as test_err:
+                    err_text = str(test_err)
+                    if "command not found" in err_text or "退出码 127" in err_text:
+                        run_gate_command(
+                            fallback_test_command(cmd),
+                            repo_dir,
+                            workspace / "tests-fallback.log",
+                            gate_timeout,
+                        )
+                    else:
+                        raise
+        except FleetError as gate_error:
+            if "LOCAL_GATE_FAILED" in str(gate_error):
+                raise FleetError(f"{gate_error}\n[TREE_HASH:{tree_hash}]") from gate_error
+            raise
+        push_cmd = ["git", "push", "--force-with-lease", "--set-upstream", "origin", branch]
+        push = subprocess.run(
+            push_cmd,
+            cwd=repo_dir,
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+            env={**os.environ, "PATH": REMOTE_PATH},
+        )
+        if push.returncode != 0:
+            raise FleetError(f"{push.stderr.strip()}\n{push.stdout.strip()}")
+    except Exception:
+        # Always surface token usage to controller even when post-agent steps fail.
+        print_usage_marker(usage)
         raise
-    push_cmd = ["git", "push", "--force-with-lease", "--set-upstream", "origin", branch]
-    push = subprocess.run(
-        push_cmd,
-        cwd=repo_dir,
-        capture_output=True,
-        text=True,
-        timeout=180,
-        check=False,
-        env={**os.environ, "PATH": REMOTE_PATH},
-    )
-    if push.returncode != 0:
-        raise FleetError(f"{push.stderr.strip()}\n{push.stdout.strip()}")
-    usage = read_kimi_session_usage(workspace)
     return {
         "branch": branch,
         "head_commit": head,
@@ -1257,25 +1316,35 @@ def run_review(request: dict[str, Any], config: dict[str, Any]) -> dict[str, Any
     current = run_checked(["git", "rev-parse", "HEAD"], cwd=repo_dir).stdout.strip()
     if current != request["head_commit"]:
         raise FleetError("审查前远端候选提交已变化")
-    run_logged(
-        [
-            "kiro-cli",
-            "chat",
-            "--v3",
-            "--no-interactive",
-            "--workspace-trust=untrusted",
-            "--trust-tools=fs_read,execute_bash",
-            "--model",
-            config["roles"]["reviewer"]["model"],
-            review_prompt(request),
-        ],
-        cwd=repo_dir,
-        stdout_path=workspace / "review-output.txt",
-        stderr_path=workspace / "review-stderr.log",
-        timeout=int(request["agent_timeout_seconds"]),
-    )
-    if run_checked(["git", "status", "--porcelain"], cwd=repo_dir).stdout.strip():
-        raise FleetError("Reviewer 修改了候选工作区，审查结果无效")
+    try:
+        run_logged(
+            [
+                "kiro-cli",
+                "chat",
+                "--v3",
+                "--no-interactive",
+                "--workspace-trust=untrusted",
+                "--trust-tools=fs_read,execute_bash",
+                "--model",
+                config["roles"]["reviewer"]["model"],
+                review_prompt(request),
+            ],
+            cwd=repo_dir,
+            stdout_path=workspace / "review-output.txt",
+            stderr_path=workspace / "review-stderr.log",
+            timeout=int(request["agent_timeout_seconds"]),
+        )
+        if run_checked(["git", "status", "--porcelain"], cwd=repo_dir).stdout.strip():
+            raise FleetError("Reviewer 修改了候选工作区，审查结果无效")
+    except Exception:
+        err_stat = fleet_credit_monitor.parse_kiro_session_credits(
+            (workspace / "review-output.txt").read_text(errors="replace")
+            + (workspace / "review-stderr.log").read_text(errors="replace")
+            if (workspace / "review-output.txt").exists()
+            else (workspace / "review-stderr.log").read_text(errors="replace")
+        )
+        print_usage_marker({"credits": err_stat["credits"], "input_tokens": 0, "output_tokens": 0})
+        raise
     review = parse_review((workspace / "review-output.txt").read_text(), request["head_commit"])
     rev_session_stat = fleet_credit_monitor.parse_kiro_session_credits(
         (workspace / "review-output.txt").read_text(errors="replace")
@@ -1657,25 +1726,34 @@ def run_task(
         }
         memo: dict[str, Any] = {}
 
+        def account_usage(usage_data: dict[str, Any]) -> None:
+            store.record_budget(issue_number, role, usage_data)
+            emit_credit_alerts(
+                config,
+                usage_data,
+                role,
+                "implement",
+                issue_number=issue_number,
+                task_id=task_id,
+            )
+
         def implement_once():
             if "implemented" not in memo:
                 check_issue_budget(store, config, issue_number)
                 target_script = shlex.quote(runtime_script_command())
-                raw = run_checked(
+                proc = run_checked(
                     ssh_to_role(config, role) + [f"python3.12 {target_script} remote-implement"],
                     input_text=json.dumps(request),
                     timeout=int(config["agent_timeout_seconds"]) + 300,
-                ).stdout.strip()
-                parsed = json.loads(raw.splitlines()[-1])
-                store.record_budget(issue_number, role, parsed.get("usage") or {})
-                emit_credit_alerts(
-                    config,
-                    parsed.get("usage") or {},
-                    role,
-                    "implement",
-                    issue_number=issue_number,
-                    task_id=task_id,
+                    allow_failure=True,
                 )
+                if getattr(proc, "returncode", 0) != 0:
+                    for u_data in extract_usage_markers(proc.stdout):
+                        account_usage(u_data)
+                    raise FleetError(proc.stderr.strip() or proc.stdout.strip()[-1500:])
+                raw = proc.stdout.strip()
+                parsed = json.loads(raw.splitlines()[-1])
+                account_usage(parsed.get("usage") or {})
                 memo["implemented"] = parsed
             return memo["implemented"]
 
@@ -1711,11 +1789,25 @@ def run_task(
                 check_issue_budget(store, config, issue_number)
                 review_script = shlex.quote(runtime_script_command())
                 review_req = {**request, "pr_url": pr_url, "head_commit": head_commit}
-                raw = run_checked(
+                proc = run_checked(
                     ssh_to_role(config, "reviewer") + [f"python3.12 {review_script} remote-review"],
                     input_text=json.dumps(review_req),
                     timeout=int(config["agent_timeout_seconds"]) + 300,
-                ).stdout.strip()
+                    allow_failure=True,
+                )
+                if getattr(proc, "returncode", 0) != 0:
+                    for u_data in extract_usage_markers(proc.stdout):
+                        store.record_budget(issue_number, "reviewer", u_data)
+                        emit_credit_alerts(
+                            config,
+                            u_data,
+                            "reviewer",
+                            "review",
+                            issue_number=issue_number,
+                            task_id=task_id,
+                        )
+                    raise FleetError(proc.stderr.strip() or proc.stdout.strip()[-1500:])
+                raw = proc.stdout.strip()
                 parsed = parse_review(raw, head_commit)
                 parsed = review_filter(parsed, config, pr_url)
                 store.record_budget(issue_number, "reviewer", parsed.get("usage") or {})
@@ -1761,15 +1853,15 @@ def run_task(
         current_review = run_program_stage(
             "review", lambda head=head_commit: review_once(head), on_incident
         )
+
+        def publish_and_verify() -> None:
+            submit_github_review(config, current_review, current_pr)
+            verify_review(config, current_review, current_pr)
+
+        run_program_stage("publish_review", publish_and_verify, on_incident)
         store.event("review.completed", current_review, issue_number, task_id)
 
         if current_review["verdict"] == "APPROVE":
-
-            def publish_and_verify() -> None:
-                submit_github_review(config, current_review, current_pr)
-                verify_review(config, current_review, current_pr)
-
-            run_program_stage("publish_review", publish_and_verify, on_incident)
             ci_failure = run_program_stage(
                 "ci", lambda: ci_feedback(config, current_pr, repo_dir), on_incident
             )
