@@ -26,8 +26,6 @@ def release_repo(tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     repo.mkdir()
     _git(repo, "init")
-    _git(repo, "config", "user.name", "Stage Gate Test")
-    _git(repo, "config", "user.email", "stage-gate@example.invalid")
 
     script = repo / "scripts" / "a.py"
     script.parent.mkdir()
@@ -36,13 +34,24 @@ def release_repo(tmp_path, monkeypatch):
     binary.parent.mkdir()
     binary.write_bytes(b"\x00\xff\n\x00")
     _git(repo, "add", "scripts/a.py", "assets/data.bin")
-    _git(repo, "commit", "-m", "v1")
+    _git(
+        repo,
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@e",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-m",
+        "v1",
+    )
     _git(repo, "tag", "v1")
 
-    prod_root = tmp_path / "deployment" / "releases"
+    prod_root = tmp_path / "releases"
     old_release = prod_root / "v0"
     old_release.mkdir(parents=True)
-    (prod_root / "current").symlink_to(old_release, target_is_directory=True)
+    (prod_root / "current").symlink_to("v0", target_is_directory=True)
     return repo, prod_root
 
 
@@ -56,6 +65,7 @@ def test_verified_gate_writes_approval_without_touching_production_current(
     repo, prod_root = release_repo
     current = prod_root / "current"
     original_link = os.readlink(current)
+    original_prod_entries = sorted(prod_root.iterdir())
     approval_file, state_file = _gate_paths(tmp_path)
     calls = []
 
@@ -74,22 +84,22 @@ def test_verified_gate_writes_approval_without_touching_production_current(
         runner=runner,
     )
 
+    staging_dir = tmp_path / "releases-staging" / "v1"
     assert result["status"] == "verified"
     assert result["cached"] is False
     assert result["release_id"] == "v1"
+    assert Path(result["staging_dir"]) == staging_dir
+    assert not staging_dir.is_relative_to(prod_root)
+    assert (staging_dir / "scripts" / "a.py").read_bytes() == b'print("v1")\n'
     assert [call[0] for call in calls] == ["compile", "smoke"]
-    assert all(call[1] == Path(result["staging_dir"]) for call in calls)
+    assert all(call[1] == staging_dir for call in calls)
     assert all(call[2] == 300 for call in calls)
-    assert Path(result["staging_dir"]) == gate.staging_root_for(prod_root) / "v1"
-    assert (Path(result["staging_dir"]) / "scripts" / "a.py").read_bytes() == (
-        b'print("v1")\n'
-    )
 
     approval = gate.read_prod_approval(approval_file)
     assert approval is not None
     assert approval["release_id"] == "v1"
     assert approval["staging_verified"] is True
-    assert approval["staging_dir"] == result["staging_dir"]
+    assert approval["staging_dir"] == str(staging_dir)
     assert approval["marker"] == ""
     assert approval_file.stat().st_mode & 0o777 == 0o644
 
@@ -99,15 +109,20 @@ def test_verified_gate_writes_approval_without_touching_production_current(
     assert current.is_symlink()
     assert os.readlink(current) == original_link
     assert current.resolve() == prod_root / "v0"
+    assert sorted(prod_root.iterdir()) == original_prod_entries
 
 
-def test_failed_smoke_short_circuits_and_preserves_old_approval(release_repo, tmp_path):
+@pytest.mark.parametrize("has_old_approval", [True, False])
+def test_failed_smoke_short_circuits_and_preserves_approval(
+    release_repo, tmp_path, has_old_approval
+):
     repo, prod_root = release_repo
     original_link = os.readlink(prod_root / "current")
     approval_file, state_file = _gate_paths(tmp_path)
-    approval_file.parent.mkdir(parents=True)
     old_approval = b'{"release_id":"v0","staging_verified":true}\n'
-    approval_file.write_bytes(old_approval)
+    if has_old_approval:
+        approval_file.parent.mkdir(parents=True)
+        approval_file.write_bytes(old_approval)
     calls = []
 
     def runner(cmd, cwd, timeout):
@@ -129,9 +144,13 @@ def test_failed_smoke_short_circuits_and_preserves_old_approval(release_repo, tm
     assert result["status"] == "failed"
     assert result["cached"] is False
     assert calls == ["first", "second"]
+    assert "third" not in calls
     assert len(result["gate_result"]["checks"]) == 2
     assert result["gate_result"]["failed_command"] == "second"
-    assert approval_file.read_bytes() == old_approval
+    if has_old_approval:
+        assert approval_file.read_bytes() == old_approval
+    else:
+        assert not approval_file.exists()
     assert os.readlink(prod_root / "current") == original_link
 
 
@@ -195,8 +214,9 @@ def test_failed_cache_requires_explicit_retry(release_repo, tmp_path):
 @pytest.mark.parametrize(
     "gate_result",
     [
-        {"passed": False, "staging_dir": "/tmp/example/v1"},
-        {"passed": True, "staging_dir": "/tmp/example/v0"},
+        {"passed": False, "staging_dir": "staging/v1"},
+        {"passed": 1, "staging_dir": "staging/v1"},
+        {"passed": True, "staging_dir": "staging/v0"},
         {"passed": True, "staging_dir": ""},
     ],
 )
@@ -212,9 +232,9 @@ def test_approval_rejection_preserves_existing_file(tmp_path, gate_result):
     assert list(tmp_path.glob(".tmp-*-approval.json")) == []
 
 
-@pytest.mark.parametrize("release_id", ["", "../v2", "v1..v2", "a/b", "a" * 81, 1])
+@pytest.mark.parametrize("release_id", ["", "..", "../evil", "v1..v2", "a/b", "a" * 81, 1])
 def test_build_rejects_invalid_release_id_without_writing(tmp_path, release_id):
-    prod_root = tmp_path / "deployment" / "releases"
+    prod_root = tmp_path / "releases"
 
     with pytest.raises(ValueError):
         gate.build_staging_release(tmp_path / "repo", release_id, prod_root, ["a.py"])
@@ -247,11 +267,11 @@ def test_build_reports_missing_git_path_and_preserves_binary_content(release_rep
 
 
 def test_staging_root_is_sibling_and_does_not_create_directories(tmp_path):
-    prod_root = tmp_path / "deployment" / "releases"
+    prod_root = tmp_path / "releases"
 
     staging_root = gate.staging_root_for(prod_root)
 
-    assert staging_root == tmp_path / "deployment" / "releases-staging"
+    assert staging_root == tmp_path / "releases-staging"
     assert not staging_root.exists()
 
 
