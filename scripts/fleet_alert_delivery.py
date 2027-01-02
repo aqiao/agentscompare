@@ -91,7 +91,9 @@ def record_alert(db_path: Path, alert: dict, now_iso: str | None = None) -> int:
                         _alert_dedupe_key(alert),
                         alert.get("title"),
                         _alert_summary(alert),
-                        json.dumps(alert.get("metrics", {}), ensure_ascii=False),
+                        json.dumps(
+                            alert.get("metrics", {}), ensure_ascii=False, default=str
+                        ),
                         created_at,
                     ),
                 )
@@ -296,7 +298,11 @@ def deliver_alerts_webhook(
         ok = bool(response.get("ok")) if isinstance(response, dict) else bool(response)
         return {"ok": ok, "channel": "webhook"}
     except Exception as exc:
-        return {"ok": False, "channel": "webhook", "error": str(exc)[:200]}
+        return {
+            "ok": False,
+            "channel": "webhook",
+            "error": type(exc).__name__,
+        }
 
 
 def _update_delivery_results(db_path: Path, alert_ids: list[int], results: list[dict]) -> None:
@@ -347,24 +353,51 @@ def process_alerts_batch(
         ensure_alerts_schema(db_path)
         now_ts = _parse_iso_timestamp(now_iso) if now_iso else time.time()
         to_send = filter_alerts_by_db_cooldown(db_path, alerts, now_ts)
-        saved_ids = [record_alert(db_path, alert, now_iso=now_iso) for alert in to_send]
-
+        saved_ids = []
+        saved_alerts = []
         sent_results = []
-        if to_send:
-            text = markdown_body or "\n\n".join(_alert_summary(alert) for alert in to_send)
+        for alert in to_send:
+            alert_id = record_alert(db_path, alert, now_iso=now_iso)
+            if alert_id > 0:
+                saved_ids.append(alert_id)
+                saved_alerts.append(alert)
+            else:
+                sent_results.append(
+                    {
+                        "ok": False,
+                        "channel": "persistence",
+                        "error": "alert_record_failed",
+                    }
+                )
+
+        if saved_alerts:
+            text = markdown_body or "\n\n".join(
+                _alert_summary(alert) for alert in saved_alerts
+            )
             text = text[:5000]
             if repo:
                 sent_results.append(deliver_alerts_github(repo, text, gh_runner))
             if webhook_secret_ref:
-                webhook_url = load_webhook_secret(webhook_secret_ref, sm_client=sm_client, env=env)
-                sent_results.append(
-                    deliver_alerts_webhook(
-                        text,
-                        webhook_url or "",
-                        platform=webhook_platform,
-                        poster=poster,
-                    )
+                webhook_url = load_webhook_secret(
+                    webhook_secret_ref, sm_client=sm_client, env=env
                 )
+                if webhook_url:
+                    sent_results.append(
+                        deliver_alerts_webhook(
+                            text,
+                            webhook_url,
+                            platform=webhook_platform,
+                            poster=poster,
+                        )
+                    )
+                else:
+                    sent_results.append(
+                        {
+                            "ok": False,
+                            "channel": "webhook",
+                            "error": "webhook_secret_unavailable",
+                        }
+                    )
         if saved_ids:
             _update_delivery_results(db_path, saved_ids, sent_results)
         return {

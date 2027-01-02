@@ -89,6 +89,19 @@ def test_record_alert_persists_explicit_fields(tmp_path):
     assert row["created_at"] == "2027-01-01T12:00:00Z"
 
 
+def test_record_alert_serializes_non_json_metric_values(tmp_path):
+    db_path = tmp_path / "alerts.db"
+    observed_at = datetime(2027, 1, 1, 12, 0, tzinfo=UTC)
+
+    alert_id = delivery.record_alert(
+        db_path, {"metrics": {"observed_at": observed_at}}, now_iso=BASE_ISO
+    )
+
+    assert alert_id > 0
+    row = _fetch_alerts(db_path)[0]
+    assert json.loads(row["metrics_json"]) == {"observed_at": str(observed_at)}
+
+
 def test_cooldown_suppresses_recent_key_and_allows_other_or_expired_keys(tmp_path):
     db_path = tmp_path / "alerts.db"
     delivery.record_alert(db_path, {"dedupe_key": "usage:backend"}, now_iso=BASE_ISO)
@@ -370,9 +383,11 @@ def test_deliver_alerts_webhook_handles_empty_url_and_poster_exception():
     result = delivery.deliver_alerts_webhook(
         "告警", "https://example.invalid/hook", poster=poster
     )
-    assert result["ok"] is False
-    assert result["channel"] == "webhook"
-    assert result["error"] == "network unavailable"
+    assert result == {
+        "ok": False,
+        "channel": "webhook",
+        "error": "RuntimeError",
+    }
 
 
 def test_process_batch_delivers_one_aggregate_to_both_channels(tmp_path):
@@ -474,6 +489,92 @@ def test_process_batch_keeps_saved_row_when_every_channel_fails(tmp_path):
     assert rows[0]["delivery_status"] == "failed_all"
     assert rows[0]["delivered_to"] is None
     assert "comment denied" in rows[0]["last_error"]
+
+
+def test_process_batch_does_not_deliver_alerts_that_fail_to_save(tmp_path):
+    db_path = tmp_path / "alerts.db"
+    calls = []
+
+    def runner(args, input_json=None):
+        calls.append((args, input_json))
+        return 0, "{}"
+
+    alert = {"alert_type": None, "dedupe_key": "broken", "body": "无法落库"}
+    for _ in range(3):
+        result = delivery.process_alerts_batch(
+            db_path,
+            "",
+            [alert],
+            repo="owner/repo",
+            gh_runner=runner,
+            now_iso=BASE_ISO,
+        )
+
+        assert result["processed"] == 0
+        assert result["suppressed"] == 0
+        assert result["alert_ids"] == []
+        assert result["results"] == [
+            {
+                "ok": False,
+                "channel": "persistence",
+                "error": "alert_record_failed",
+            }
+        ]
+    assert calls == []
+    assert _fetch_alerts(db_path) == []
+
+
+def test_process_batch_redacts_webhook_url_from_results_and_last_error(tmp_path):
+    db_path = tmp_path / "alerts.db"
+    secret_url = "https://example.invalid/hook?key=SECRET123"
+
+    def poster(url, payload):
+        raise ValueError(f"unknown url type: '{url}'")
+
+    result = delivery.process_alerts_batch(
+        db_path,
+        "",
+        [{"body": "密钥脱敏"}],
+        webhook_secret_ref="env:HOOK",
+        poster=poster,
+        env={"HOOK": secret_url},
+        now_iso=BASE_ISO,
+    )
+
+    assert result["processed"] == 1
+    assert result["results"] == [
+        {"ok": False, "channel": "webhook", "error": "ValueError"}
+    ]
+    assert secret_url not in json.dumps(result, ensure_ascii=False)
+    row = _fetch_alerts(db_path)[0]
+    assert row["delivery_status"] == "failed_all"
+    assert row["last_error"] == "ValueError"
+    assert secret_url not in row["last_error"]
+    assert "SECRET123" not in row["last_error"]
+
+
+def test_process_batch_reports_webhook_secret_loading_failure(tmp_path):
+    db_path = tmp_path / "alerts.db"
+
+    result = delivery.process_alerts_batch(
+        db_path,
+        "",
+        [{"body": "缺少密钥"}],
+        webhook_secret_ref="env:MISSING",
+        env={},
+        now_iso=BASE_ISO,
+    )
+
+    assert result["results"] == [
+        {
+            "ok": False,
+            "channel": "webhook",
+            "error": "webhook_secret_unavailable",
+        }
+    ]
+    row = _fetch_alerts(db_path)[0]
+    assert row["delivery_status"] == "failed_all"
+    assert row["last_error"] == "webhook_secret_unavailable"
 
 
 def test_process_batch_empty_input_and_unexpected_error(tmp_path, monkeypatch):
