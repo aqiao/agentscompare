@@ -68,6 +68,14 @@ def test_redact_secrets_replaces_entire_multiline_pem_and_preserves_other_text()
     assert "ZmFrZS1ub3QtYS1yZWFsLWtleQ" not in redacted
 
 
+def test_redact_secrets_replaces_multiple_pem_blocks_independently():
+    text = f"{FAKE_PEM}\nkeep this\n{FAKE_PEM}"
+
+    assert fleet_issue_factory.redact_secrets(text) == (
+        "<REDACTED_KEY>\nkeep this\n<REDACTED_KEY>"
+    )
+
+
 def test_redact_secrets_preserves_ordinary_error_text():
     text = "ValueError: invalid input\n  at worker.py:12\n"
 
@@ -335,6 +343,23 @@ def test_build_issue_payload_redacts_title_and_body_and_includes_metadata():
     assert "ZmFrZS1ub3QtYS1yZWFsLWtleQ" not in body
 
 
+def test_build_issue_payload_redacts_category_stage_and_release_metadata():
+    token = "github_pat_" + "A_" * 18
+
+    payload = fleet_issue_factory.build_issue_payload(
+        f"runtime {token}",
+        f"worker {token}",
+        "broken",
+        FINGERPRINT,
+        release_id=f"release {token}",
+    )
+
+    assert token not in payload["title"]
+    assert token not in payload["body"]
+    assert payload["title"].count("<REDACTED_TOKEN>") == 2
+    assert payload["body"].count("<REDACTED_TOKEN>") == 3
+
+
 def test_build_issue_payload_truncates_title_to_90_characters():
     payload = fleet_issue_factory.build_issue_payload(
         "runtime", "worker", "x" * 500, FINGERPRINT
@@ -358,6 +383,51 @@ def test_build_issue_payload_truncates_both_snippets_to_1500_characters():
     assert "E" * 1501 not in body
     assert "T" * 1500 in body
     assert "T" * 1501 not in body
+
+
+@pytest.mark.parametrize("snippet_field", ["error_text", "sample_tail"])
+def test_build_issue_payload_redacts_tokens_before_truncating_snippets(snippet_field):
+    token = "ghp_" + "A" * 36
+    snippet = "ordinary first line\n" + "x" * 1460 + " " + token
+    snippets = {"error_text": "ordinary failure", "sample_tail": ""}
+    snippets[snippet_field] = snippet
+
+    payload = fleet_issue_factory.build_issue_payload(
+        "runtime",
+        "worker",
+        snippets["error_text"],
+        FINGERPRINT,
+        sample_tail=snippets["sample_tail"],
+    )
+
+    assert "ghp_" not in payload["body"]
+    assert token not in payload["body"]
+    assert "<REDACTED_TOKEN>" in payload["body"]
+
+
+@pytest.mark.parametrize("snippet_field", ["error_text", "sample_tail"])
+def test_build_issue_payload_redacts_pem_before_truncating_snippets(snippet_field):
+    key_content = "ZmFrZS1ub3QtYS1yZWFsLWtleQ==" * 4
+    long_pem = (
+        "-----BEGIN FAKE PRIVATE KEY-----\n"
+        + key_content
+        + "\n-----END FAKE PRIVATE KEY-----"
+    )
+    snippet = "ordinary first line\n" + "x" * 1400 + "\n" + long_pem
+    snippets = {"error_text": "ordinary failure", "sample_tail": ""}
+    snippets[snippet_field] = snippet
+
+    payload = fleet_issue_factory.build_issue_payload(
+        "runtime",
+        "worker",
+        snippets["error_text"],
+        FINGERPRINT,
+        sample_tail=snippets["sample_tail"],
+    )
+
+    assert "BEGIN FAKE PRIVATE KEY" not in payload["body"]
+    assert "ZmFrZS1ub3QtYS1yZWFsLWtleQ" not in payload["body"]
+    assert "<REDACTED_KEY>" in payload["body"]
 
 
 @pytest.mark.parametrize(
