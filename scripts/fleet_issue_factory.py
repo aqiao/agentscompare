@@ -32,6 +32,7 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _FINGERPRINT_RE = re.compile(
     r"<!--\s*fleet-bug-fingerprint:\s*([0-9a-f]{16})\s*-->"
 )
+_BACKTICK_RUN_RE = re.compile(r"`+")
 
 
 def redact_secrets(text: str) -> str:
@@ -154,6 +155,17 @@ def _truncate_title(title: str) -> str:
     return title[: MAX_TITLE_CHARS - 1].rstrip() + "…"
 
 
+def _clean_metadata(text: str) -> str:
+    return _WHITESPACE_RE.sub(" ", redact_secrets(text)).strip()
+
+
+def _markdown_code_block(text: str) -> str:
+    runs = _BACKTICK_RUN_RE.findall(text)
+    longest_run = max((len(run) for run in runs), default=0)
+    fence = "`" * max(3, longest_run + 1)
+    return f"{fence}text\n{text}\n{fence}"
+
+
 def build_issue_payload(
     category: str,
     stage: str,
@@ -165,14 +177,22 @@ def build_issue_payload(
     allowed_files: list[str] | None = None,
 ) -> dict:
     """Build a redacted standard issue payload for an automatic bug fix."""
+    clean_category = _clean_metadata(category)
+    clean_stage = _clean_metadata(stage)
+    clean_release_id = _clean_metadata(release_id)
     redacted_error = redact_secrets(error_text)
     summary = next(
         (line.strip() for line in redacted_error.splitlines() if line.strip()),
         "",
     )
-    title = _truncate_title(f"[AutoFix] {category}/{stage or '-'}: {summary}")
+    summary = _WHITESPACE_RE.sub(" ", summary)
+    title = _truncate_title(
+        f"[AutoFix] {clean_category}/{clean_stage or '-'}: {summary}"
+    )
     error_snippet = redacted_error[:MAX_SNIPPET_CHARS]
     tail_snippet = redact_secrets(sample_tail)[:MAX_SNIPPET_CHARS]
+    error_block = _markdown_code_block(error_snippet)
+    tail_block = _markdown_code_block(tail_snippet or "无")
 
     if allowed_files is None:
         allowed_files_text = "默认只允许修改非保护的业务/规则代码文件。"
@@ -185,22 +205,18 @@ def build_issue_payload(
 
 ## 错误信息
 
-- 错误分类：{category}
-- 阶段：{stage or '-'}
-- Release：{release_id or '-'}
+- 错误分类：{clean_category}
+- 阶段：{clean_stage or '-'}
+- Release：{clean_release_id or '-'}
 - 出现次数：{occurrences}
 
 ### 错误摘要
 
-```text
-{error_snippet}
-```
+{error_block}
 
 ### 日志样本尾部
 
-```text
-{tail_snippet or '无'}
-```
+{tail_block}
 
 ## 改动范围
 
