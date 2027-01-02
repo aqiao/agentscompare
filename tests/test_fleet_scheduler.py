@@ -752,3 +752,62 @@ def test_emit_credit_alerts_end_to_end_with_mock_github(tmp_path, monkeypatch):
     # Below threshold never alerts.
     low = fleet.emit_credit_alerts(config, {"credits": 3.2}, "reviewer", "review", issue_number=7)
     assert low.get("processed") == 0
+
+
+def test_fallback_test_command_and_usage_markers():
+    assert (
+        fleet.fallback_test_command("python -m pytest tests/test_calc.py")
+        == "uv run pytest tests/test_calc.py"
+    )
+    assert fleet.fallback_test_command("foo-bar") == "uv run pytest -q"
+
+    out = (
+        "some line\n"
+        + fleet.USAGE_MARKER
+        + '{"usage": {"credits": 1.5, "input_tokens": 10, "output_tokens": 2}}\n'
+        "another line\n" + fleet.USAGE_MARKER + "not-json\n"
+    )
+    markers = fleet.extract_usage_markers(out)
+    assert markers == [{"credits": 1.5, "input_tokens": 10, "output_tokens": 2}]
+
+
+def test_submit_github_review_request_changes_uses_rest_event(monkeypatch, tmp_path):
+    token_file = tmp_path / "pat"
+    token_file.write_text("ghp_fake")
+    config = {
+        "repository": "owner/repo",
+        "roles": {
+            "reviewer": {
+                "github_user": "bot",
+                "approval_github_user": "jjhe369",
+                "approval_token_file": str(token_file),
+            }
+        },
+    }
+    calls = []
+    monkeypatch.setattr(
+        fleet,
+        "run_checked",
+        lambda args, **kw: calls.append(args) or SimpleNamespace(stdout="{}"),
+    )
+    review = {
+        "verdict": "REQUEST_CHANGES",
+        "summary": "fix",
+        "findings": [{"file": "src/a.py"}],
+        "head_commit": "abc",
+    }
+    res = fleet.submit_github_review(config, review, "https://github.com/owner/repo/pull/3")
+    assert res["native_state"] == "CHANGES_REQUESTED"
+    assert "event=REQUEST_CHANGES" in calls[0]
+
+
+def test_run_checked_allow_failure_returns_nonzero_completed(monkeypatch):
+    fake_proc = __import__("subprocess").CompletedProcess(["x"], 1, stdout="out", stderr="err")
+    monkeypatch.setattr(fleet.subprocess, "run", lambda *a, **kw: fake_proc)
+    got = fleet.run_checked(["x"], allow_failure=True)
+    assert got.returncode == 1 and got.stdout == "out"
+    try:
+        fleet.run_checked(["x"])
+        raise AssertionError("expected FleetError")
+    except fleet.FleetError:
+        pass
