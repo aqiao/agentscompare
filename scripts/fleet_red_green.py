@@ -3,8 +3,22 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import time
 from collections.abc import Callable
 from pathlib import Path
+
+_TERMINATION_GRACE_SECONDS = 15.0
+_PROCESS_GROUP_POLL_INTERVAL = 0.05
+
+
+def _process_group_exists(process_group_id: int) -> bool:
+    try:
+        os.killpg(process_group_id, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 def run_command(command: str, cwd: Path, timeout: int) -> dict:
@@ -24,18 +38,23 @@ def run_command(command: str, cwd: Path, timeout: int) -> dict:
                 exit_code = process.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
                 timed_out = True
+                process_group_id = process.pid
                 try:
-                    os.killpg(process.pid, signal.SIGTERM)
+                    os.killpg(process_group_id, signal.SIGTERM)
                 except ProcessLookupError:
                     pass
-                try:
-                    process.wait(timeout=15)
-                except subprocess.TimeoutExpired:
+                deadline = time.monotonic() + _TERMINATION_GRACE_SECONDS
+                while time.monotonic() < deadline:
+                    process.poll()
+                    if not _process_group_exists(process_group_id):
+                        break
+                    time.sleep(_PROCESS_GROUP_POLL_INTERVAL)
+                if _process_group_exists(process_group_id):
                     try:
-                        os.killpg(process.pid, signal.SIGKILL)
+                        os.killpg(process_group_id, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
-                    process.wait()
+                process.wait()
                 exit_code = -9
 
         output_tail = log_path.read_bytes().decode("utf-8", errors="replace")[-3000:]
@@ -50,6 +69,8 @@ def run_command(command: str, cwd: Path, timeout: int) -> dict:
 
 
 def prepare_detached_worktree(repo_dir: Path, ref: str, dest_dir: Path) -> Path:
+    repo_dir = Path(repo_dir).resolve()
+    dest_dir = Path(dest_dir).resolve()
     subprocess.run(
         [
             "git",
@@ -68,6 +89,8 @@ def prepare_detached_worktree(repo_dir: Path, ref: str, dest_dir: Path) -> Path:
 
 
 def remove_worktree(repo_dir: Path, worktree_dir: Path) -> None:
+    repo_dir = Path(repo_dir).resolve()
+    worktree_dir = Path(worktree_dir).resolve()
     subprocess.run(
         [
             "git",
@@ -131,10 +154,28 @@ def verify_red_green(
     command_runner: Callable | None = None,
     timeout: int = 600,
 ) -> dict:
-    repo_dir = Path(repo_dir)
-    work_root = Path(work_root)
+    repo_dir = Path(repo_dir).resolve()
+    work_root = Path(work_root).resolve()
     work_root.mkdir(parents=True, exist_ok=True)
     test_files = select_test_files(changed_files)
+    if not test_files:
+        return _empty_result(test_files)
+
+    subprocess.run(
+        ["git", "-C", str(repo_dir), "rev-parse", "--verify", f"{head_ref}^{{commit}}"],
+        check=True,
+        capture_output=True,
+    )
+    test_files = [
+        path
+        for path in test_files
+        if subprocess.run(
+            ["git", "-C", str(repo_dir), "cat-file", "-e", f"{head_ref}:{path}"],
+            check=False,
+            capture_output=True,
+        ).returncode
+        == 0
+    ]
     result = _empty_result(test_files)
     if not test_files:
         return result
@@ -189,6 +230,8 @@ def verify_red_green(
 
 
 def format_agent_feedback(result: dict, max_chars: int = 2000) -> str:
+    if max_chars <= 0:
+        return ""
     if result["passed"]:
         return "Red-Green 与全量测试均通过。"[:max_chars]
 
@@ -205,10 +248,18 @@ def format_agent_feedback(result: dict, max_chars: int = 2000) -> str:
         "FULL_SUITE_FAILED": ("full_suite_exit_code", "full_output_tail"),
     }
     lines = [f"验证未通过：{messages.get(reason, '未知原因')}。"]
-    if reason in stages:
-        code_key, output_key = stages[reason]
-        lines.append(f"退出码：{result.get(code_key)}")
-        output_tail = result.get(output_key)
-        if output_tail:
-            lines.extend(["日志尾部：", output_tail])
-    return "\n".join(lines)[:max_chars]
+    if reason not in stages:
+        return "\n".join(lines)[:max_chars]
+
+    code_key, output_key = stages[reason]
+    lines.append(f"退出码：{result.get(code_key)}")
+    prefix = "\n".join(lines)
+    output_tail = result.get(output_key)
+    if not output_tail:
+        return prefix[:max_chars]
+
+    prefix += "\n日志尾部：\n"
+    budget = max_chars - len(prefix)
+    if budget <= 0:
+        return prefix[:max_chars]
+    return prefix + output_tail[-budget:]

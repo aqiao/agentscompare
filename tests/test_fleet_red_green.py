@@ -1,7 +1,10 @@
 import importlib.util
+import os
 import shlex
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -332,3 +335,174 @@ def test_run_command_kills_process_group_on_timeout(tmp_path: Path) -> None:
     assert result["timed_out"] is True
     assert result["exit_code"] < 0
     assert len(result["output_tail"]) <= 3000
+
+
+def test_format_agent_feedback_preserves_end_of_long_log() -> None:
+    result = {
+        "passed": False,
+        "reason": "FULL_SUITE_FAILED",
+        "full_suite_exit_code": 4,
+        "full_output_tail": "x" * 3000 + "FINAL_ERROR",
+    }
+
+    feedback = fleet_red_green.format_agent_feedback(result)
+
+    assert len(feedback) <= 2000
+    assert "全量测试失败" in feedback
+    assert "退出码：4" in feedback
+    assert feedback.endswith("FINAL_ERROR")
+    assert fleet_red_green.format_agent_feedback(result, max_chars=0) == ""
+
+
+def test_verify_red_green_ignores_deleted_test_files(tmp_path: Path) -> None:
+    repo_dir, _, _ = _make_repository(tmp_path)
+    old_test = repo_dir / "tests" / "test_old.py"
+    old_test.write_text("def test_old():\n    assert True\n", encoding="utf-8")
+    _git(repo_dir, "add", ".")
+    _git(repo_dir, "commit", "-m", "add old test")
+    base_ref = _git(repo_dir, "rev-parse", "HEAD")
+
+    old_test.unlink()
+    new_test = repo_dir / "tests" / "test_new.py"
+    new_test.write_text("def test_new():\n    assert True\n", encoding="utf-8")
+    _git(repo_dir, "add", "--all")
+    _git(repo_dir, "commit", "-m", "replace old test")
+    head_ref = _git(repo_dir, "rev-parse", "HEAD")
+    work_root = _make_work_root(tmp_path)
+    responses = iter(
+        [
+            {"exit_code": 1, "output_tail": "red failure"},
+            {"exit_code": 0, "output_tail": "green passed"},
+            {"exit_code": 0, "output_tail": "full passed"},
+        ]
+    )
+
+    def runner(command: str, cwd: Path, timeout: int) -> dict:
+        assert (cwd / "src" / "calculator.py").exists()
+        assert (cwd / "tests" / "test_new.py").exists()
+        if cwd.name == "base-ws":
+            assert (cwd / "tests" / "test_old.py").exists()
+        else:
+            assert not (cwd / "tests" / "test_old.py").exists()
+        return next(responses)
+
+    result = fleet_red_green.verify_red_green(
+        repo_dir,
+        base_ref,
+        head_ref,
+        TEST_COMMAND,
+        FULL_TEST_COMMAND,
+        work_root,
+        ["tests/test_old.py", "tests/test_new.py"],
+        command_runner=runner,
+    )
+
+    assert result["passed"] is True
+    assert result["test_files"] == ["tests/test_new.py"]
+    assert result["base_exit_code"] == 1
+    assert result["head_exit_code"] == 0
+    assert result["full_suite_exit_code"] == 0
+    _assert_cleaned_up(repo_dir, work_root)
+
+
+def test_verify_red_green_rejects_only_deleted_test_files(tmp_path: Path) -> None:
+    repo_dir, _, base_ref = _make_repository(tmp_path)
+    (repo_dir / "tests" / "test_calculator.py").unlink()
+    _git(repo_dir, "add", "--all")
+    _git(repo_dir, "commit", "-m", "delete regression test")
+    head_ref = _git(repo_dir, "rev-parse", "HEAD")
+    work_root = _make_work_root(tmp_path)
+
+    def runner(command: str, cwd: Path, timeout: int) -> dict:
+        raise AssertionError("runner must not be called")
+
+    result = fleet_red_green.verify_red_green(
+        repo_dir,
+        base_ref,
+        head_ref,
+        TEST_COMMAND,
+        FULL_TEST_COMMAND,
+        work_root,
+        ["tests/test_calculator.py"],
+        command_runner=runner,
+    )
+
+    assert result["passed"] is False
+    assert result["reason"] == "NO_REGRESSION_TEST"
+    assert result["test_files"] == []
+    assert result["base_exit_code"] is None
+    assert result["head_exit_code"] is None
+    assert result["full_suite_exit_code"] is None
+    _assert_cleaned_up(repo_dir, work_root)
+
+
+def test_verify_red_green_resolves_relative_work_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir, base_ref, head_ref = _make_repository(tmp_path)
+    work_root = _make_work_root(tmp_path)
+    state_before = _repository_state(repo_dir)
+    responses = iter(
+        [
+            {"exit_code": 1, "output_tail": "red failure"},
+            {"exit_code": 0, "output_tail": "green passed"},
+            {"exit_code": 0, "output_tail": "full passed"},
+        ]
+    )
+    calls = []
+
+    def runner(command: str, cwd: Path, timeout: int) -> dict:
+        assert cwd.is_absolute()
+        assert (cwd / "src" / "calculator.py").exists()
+        calls.append(cwd)
+        return next(responses)
+
+    monkeypatch.chdir(tmp_path)
+    result = fleet_red_green.verify_red_green(
+        repo_dir,
+        base_ref,
+        head_ref,
+        TEST_COMMAND,
+        FULL_TEST_COMMAND,
+        Path("work"),
+        ["tests/test_calculator.py"],
+        command_runner=runner,
+    )
+
+    assert result["passed"] is True
+    assert calls == [work_root / "base-ws", work_root / "head-ws", work_root / "head-ws"]
+    assert not (repo_dir / "work").exists()
+    assert _repository_state(repo_dir) == state_before
+    _assert_cleaned_up(repo_dir, work_root)
+
+
+def test_run_command_kills_children_that_ignore_sigterm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(fleet_red_green, "_TERMINATION_GRACE_SECONDS", 0.1)
+    pid_file = tmp_path / "child.pid"
+    command = (
+        "(trap '' TERM; exec sleep 37) & child=$!; "
+        f"printf '%s' \"$child\" > {shlex.quote(str(pid_file))}; wait"
+    )
+
+    result = fleet_red_green.run_command(command, tmp_path, timeout=1)
+
+    assert result["timed_out"] is True
+    assert result["exit_code"] < 0
+    child_pid = int(pid_file.read_text(encoding="utf-8"))
+    try:
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                break
+            if time.monotonic() >= deadline:
+                pytest.fail(f"child process {child_pid} survived process-group cleanup")
+            time.sleep(0.02)
+    finally:
+        try:
+            os.kill(child_pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
