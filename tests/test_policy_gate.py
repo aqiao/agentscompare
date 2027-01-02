@@ -73,3 +73,11 @@ def test_budget_lines_protected_outside_tests():
 )
 def test_each_protected_entry_requires_label(path):
     assert gate.is_protected_path(path)
+
+
+def test_budget_keywords_in_markdown_docs_are_not_blocked():
+    doc_diff = (
+        "+++ b/control/architecture/architecture.md\n"
+        "+ 错误码为 BUDGET_EXCEEDED，受 max_issue_kiro_credits 控制。\n"
+    )
+    assert gate.check_budget_diff(doc_diff, labels=set()) == []
